@@ -43,6 +43,25 @@ type SingleProbeSuccess = {
 
 type SingleProbeFailure = { ok: false; error: string };
 
+/** A models-list response body as the probes read it (array or `{ data }`). */
+type ModelsListPayload = unknown[] | { data?: unknown[] };
+
+/**
+ * Gemini `models.list` 条目 → 模型 id：`name` 剥 `models/` 前缀（任务 11-06
+ * design D8）。没有可用 name 的条目跳过（null）。
+ */
+function geminiListModelId(item: unknown): string | null {
+	const name =
+		item !== null && typeof item === "object" && !Array.isArray(item)
+			? (item as { name?: unknown }).name
+			: item;
+	if (typeof name !== "string") {
+		return null;
+	}
+	const id = name.startsWith("models/") ? name.slice("models/".length) : name;
+	return id.trim() === "" ? null : id;
+}
+
 /**
  * 单格式探测：URL / 头规则与既有单格式实现逐字保持。
  * baseUrl 前缀经 resolveEndpointBaseUrl 按格式解析（无覆盖时与既有
@@ -51,6 +70,12 @@ type SingleProbeFailure = { ok: false; error: string };
  * 成功，模型列表可能为空）；仅网络层失败（fetch reject）才算该格式失败。
  * 伪装头对所有格式生效，但全局头策略从不在此生效（spec：探测不得收敛到
  * applyHeaderPolicy——避免全局注入/剔除泄漏进探测）。
+ * gemini 格式（任务 11-06 design D8）：`GET {base}/models`（base 含版本路径），
+ * 鉴权头**只发 `x-goog-api-key`**（不双发 Authorization / x-api-key——两者并存
+ * 时上游的行为无文档陈述，不引入未核验行为；也免得 key 进 URL 日志）；响应
+ * 识别 `{ models: [{ name: "models/<id>" }] }`，剥前缀后以 `{ data: [{ id }] }`
+ * 形态返回——下游（channels / newapiChannels 的 models_json 落库）读的是
+ * `payload.data`，原样透传 Gemini 形态会把模型列表写成空数组。
  */
 async function probeChannelFormat(
 	row: EndpointBaseUrlSource,
@@ -68,8 +93,13 @@ async function probeChannelFormat(
 
 	if (format === "custom") {
 		target = baseUrl;
-	} else if (format === "openai" || format === "responses") {
-		// openai / responses format: base_url already includes version path (e.g. /v1)
+	} else if (
+		format === "openai" ||
+		format === "responses" ||
+		format === "gemini"
+	) {
+		// openai / responses / gemini format: base_url already includes version
+		// path (e.g. /v1, /v1beta)
 		target = `${baseUrl}/models`;
 	} else {
 		// anthropic format: resolver already stripped /v1, then add /v1/models
@@ -79,6 +109,8 @@ async function probeChannelFormat(
 	if (format === "anthropic") {
 		headers["x-api-key"] = apiKey;
 		headers["anthropic-version"] = "2023-06-01";
+	} else if (format === "gemini") {
+		headers["x-goog-api-key"] = apiKey;
 	} else {
 		headers.Authorization = `Bearer ${apiKey}`;
 		headers["x-api-key"] = apiKey;
@@ -109,9 +141,32 @@ async function probeChannelFormat(
 			return { ok: true, models: [] };
 		}
 
-		const payload = (await response.json().catch(() => ({ data: [] }))) as
-			| { data?: unknown[] }
-			| unknown[];
+		const rawPayload = (await response
+			.json()
+			.catch(() => ({ data: [] }))) as unknown;
+		if (format === "gemini") {
+			// Gemini models.list: { models: [{ name: "models/<id>", … }] }. The
+			// ids come back in the `{ data: [{ id }] }` shape every consumer of
+			// `payload` already reads (see the doc comment). Anything else
+			// (non-JSON, another shape) is a reachable upstream with no list.
+			const body = rawPayload as { models?: unknown } | null;
+			const listed =
+				body !== null &&
+				typeof body === "object" &&
+				!Array.isArray(body) &&
+				Array.isArray(body.models)
+					? (body.models as unknown[])
+					: [];
+			const models = listed
+				.map(geminiListModelId)
+				.filter((id): id is string => id !== null);
+			return {
+				ok: true,
+				models,
+				payload: { data: models.map((id) => ({ id })) },
+			};
+		}
+		const payload = rawPayload as ModelsListPayload;
 		const models = normalizeModelsInput(
 			Array.isArray(payload) ? payload : (payload.data ?? payload),
 		);

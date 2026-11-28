@@ -225,6 +225,245 @@ describe("fetchChannelModels — multi-format probing", () => {
 			{ api_format: "openai", ok: true, model_count: 0 },
 		]);
 	});
+
+	// --- gemini format probe (task 11-06-gemini-outbound-format, design D8) ---
+
+	const GEMINI_MODELS = {
+		models: [
+			{
+				name: "models/gemini-2.5-flash",
+				version: "002",
+				displayName: "Gemini 2.5 Flash",
+				description: "A fast model.",
+				supportedGenerationMethods: ["generateContent", "countTokens"],
+			},
+			{ name: "models/gemini-2.5-pro", displayName: "Gemini 2.5 Pro" },
+			// a name without the prefix is kept as is
+			{ name: "bare-model" },
+			// unusable entries are skipped
+			{ displayName: "no name" },
+			{ name: "" },
+			{ name: 7 },
+			null,
+		],
+		nextPageToken: "tok",
+	};
+
+	it("gemini: GET {base}/models with x-goog-api-key as the ONLY auth header; parses the models shape and strips the models/ prefix", async () => {
+		const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+		const fetchMock = vi.fn(
+			async (input: RequestInfo | URL, init?: RequestInit) => {
+				calls.push({
+					url: String(input),
+					headers: (init?.headers ?? {}) as Record<string, string>,
+				});
+				return jsonResponse(GEMINI_MODELS);
+			},
+		);
+		vi.stubGlobal("fetch", fetchMock);
+
+		const result = await fetchChannelModels(
+			"https://generativelanguage.example/v1beta",
+			"gkey",
+			["gemini"],
+		);
+
+		expect(result.ok).toBe(true);
+		expect(result.models).toEqual([
+			"gemini-2.5-flash",
+			"gemini-2.5-pro",
+			"bare-model",
+		]);
+		expect(result.results).toEqual([
+			{ api_format: "gemini", ok: true, model_count: 3 },
+		]);
+		expect(result.probe_warnings).toBeUndefined();
+
+		// base_url keeps its version path (no /v1 appended, no ?key= in the URL)
+		expect(calls).toHaveLength(1);
+		expect(calls[0].url).toBe(
+			"https://generativelanguage.example/v1beta/models",
+		);
+		expect(calls[0].url).not.toContain("gkey");
+		// the credential is x-goog-api-key and nothing else
+		expect(calls[0].headers["x-goog-api-key"]).toBe("gkey");
+		expect(Object.keys(calls[0].headers).sort()).toEqual([
+			"Content-Type",
+			"x-goog-api-key",
+		]);
+	});
+
+	it("gemini: the payload is the { data: [{ id }] } shape the models_json consumers read", async () => {
+		const fetchMock = vi.fn(async () => jsonResponse(GEMINI_MODELS));
+		vi.stubGlobal("fetch", fetchMock);
+		const result = await fetchChannelModels(
+			"https://generativelanguage.example/v1beta",
+			"gkey",
+			["gemini"],
+		);
+		// raw Gemini entries (name, no id) would be stored as an empty list by
+		// every `payload.data ?? []` consumer downstream
+		expect(result.payload).toEqual({
+			data: [
+				{ id: "gemini-2.5-flash" },
+				{ id: "gemini-2.5-pro" },
+				{ id: "bare-model" },
+			],
+		});
+		expect(JSON.stringify(result.payload)).not.toContain("description");
+	});
+
+	it("gemini: a gemini endpoint override replaces the base and keeps its version path", async () => {
+		const fetchMock = vi.fn(async () => jsonResponse(GEMINI_MODELS));
+		vi.stubGlobal("fetch", fetchMock);
+		const result = await fetchChannelModels(
+			"https://unused.example/v1beta",
+			"gkey",
+			["gemini"],
+			undefined,
+			undefined,
+			JSON.stringify({ gemini: "https://relay.example/google/v1beta/" }),
+		);
+		expect(result.ok).toBe(true);
+		expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+			"https://relay.example/google/v1beta/models",
+		);
+	});
+
+	it("gemini: disguise headers still ride on the probe (templates resolved)", async () => {
+		const fetchMock = vi.fn(async () => jsonResponse(GEMINI_MODELS));
+		vi.stubGlobal("fetch", fetchMock);
+		await fetchChannelModels(
+			"https://generativelanguage.example/v1beta",
+			"gkey",
+			["gemini"],
+			undefined,
+			JSON.stringify({ "x-disguise": "d1", "x-tpl": "{{uuid}}" }),
+		);
+		const headers = (fetchMock.mock.calls[0]?.[1]?.headers ?? {}) as Record<
+			string,
+			string
+		>;
+		expect(headers["x-disguise"]).toBe("d1");
+		expect(headers["x-tpl"]).toMatch(
+			/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+		);
+		expect(headers["x-goog-api-key"]).toBe("gkey");
+	});
+
+	it("gemini: reachability semantics unchanged — any HTTP response (401 / 403 included) is ok with no models", async () => {
+		for (const status of [401, 403, 404, 429]) {
+			const fetchMock = vi.fn(
+				async () => new Response(JSON.stringify({ error: { code: status } }), { status }),
+			);
+			vi.stubGlobal("fetch", fetchMock);
+			const result = await fetchChannelModels(
+				"https://generativelanguage.example/v1beta",
+				"bad-key",
+				["gemini"],
+			);
+			expect(result.ok).toBe(true);
+			expect(result.models).toEqual([]);
+			expect(result.probe_warnings).toBeUndefined();
+			expect(result.results).toEqual([
+				{ api_format: "gemini", ok: true, model_count: 0 },
+			]);
+		}
+	});
+
+	it("gemini: a 2xx body that is not the models shape (non-JSON / other shape) is reachable with no models", async () => {
+		for (const body of [
+			new Response("not json", { status: 200 }),
+			jsonResponse({ data: [{ id: "openai-shaped" }] }),
+			jsonResponse({ models: "not-an-array" }),
+			jsonResponse([]),
+		]) {
+			const fetchMock = vi.fn(async () => body.clone());
+			vi.stubGlobal("fetch", fetchMock);
+			const result = await fetchChannelModels(
+				"https://generativelanguage.example/v1beta",
+				"gkey",
+				["gemini"],
+			);
+			expect(result.ok).toBe(true);
+			expect(result.models).toEqual([]);
+			expect(result.payload).toEqual({ data: [] });
+		}
+	});
+
+	it("gemini: a network failure fails that format with its warning; mixed channels keep going", async () => {
+		const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url === "https://agg.example.com/v1beta/models") {
+				throw new Error("connect ECONNREFUSED");
+			}
+			expect(url).toBe("https://agg.example.com/v1/models");
+			return jsonResponse({ data: [{ id: "gpt-4o" }] });
+		});
+		vi.stubGlobal("fetch", fetchMock);
+
+		const result = await fetchChannelModels(
+			"https://agg.example.com",
+			"sk",
+			["openai", "gemini"],
+			undefined,
+			undefined,
+			JSON.stringify({
+				openai: "https://agg.example.com/v1",
+				gemini: "https://agg.example.com/v1beta",
+			}),
+		);
+
+		expect(result.ok).toBe(true);
+		expect(result.models).toEqual(["gpt-4o"]);
+		expect(result.probe_warnings).toEqual(["gemini: connect ECONNREFUSED"]);
+		expect(result.results).toEqual([
+			{ api_format: "openai", ok: true, model_count: 1 },
+			{ api_format: "gemini", ok: false, model_count: 0, error: "connect ECONNREFUSED" },
+		]);
+
+		// every format failing → overall not ok
+		const down = vi.fn(async () => {
+			throw new Error("dns failure");
+		});
+		vi.stubGlobal("fetch", down);
+		const allDown = await fetchChannelModels("https://x.com", "sk", ["gemini"]);
+		expect(allDown.ok).toBe(false);
+		expect(allDown.probe_warnings).toHaveLength(1);
+	});
+
+	it("gemini: the per-format loop and the union dedupe pick the branch up automatically", async () => {
+		const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+			if (String(input).endsWith("/v1beta/models")) {
+				return jsonResponse({
+					models: [{ name: "models/gpt-4o" }, { name: "models/gemini-2.5-flash" }],
+				});
+			}
+			return jsonResponse({ data: [{ id: "gpt-4o" }, { id: "gpt-3.5" }] });
+		});
+		vi.stubGlobal("fetch", fetchMock);
+
+		const result = await fetchChannelModels(
+			"https://agg.example.com",
+			"sk",
+			["openai", "gemini"],
+			undefined,
+			undefined,
+			JSON.stringify({
+				openai: "https://agg.example.com/v1",
+				gemini: "https://agg.example.com/v1beta",
+			}),
+		);
+
+		expect(result.ok).toBe(true);
+		// declared order, first to arrive wins the dedupe
+		expect(result.models).toEqual(["gpt-4o", "gpt-3.5", "gemini-2.5-flash"]);
+		expect(result.results).toEqual([
+			{ api_format: "openai", ok: true, model_count: 2 },
+			{ api_format: "gemini", ok: true, model_count: 2 },
+		]);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
 });
 
 describe("POST /api/channels — api_formats validation", () => {

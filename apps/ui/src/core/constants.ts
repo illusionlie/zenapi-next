@@ -47,7 +47,12 @@ export const initialChannelForm: ChannelForm = {
 	api_key: "",
 	weight: 1,
 	api_formats: ["openai"],
-	endpoint_overrides: { openai: "", responses: "", anthropic: "" },
+	endpoint_overrides: {
+		openai: "",
+		responses: "",
+		anthropic: "",
+		gemini: "",
+	},
 	custom_headers: "",
 	disguise_headers: "",
 	disguise_system_prompt: "",
@@ -61,6 +66,7 @@ export const CHANNEL_API_FORMATS: ChannelApiFormat[] = [
 	"openai",
 	"responses",
 	"anthropic",
+	"gemini",
 	"custom",
 ];
 
@@ -69,6 +75,7 @@ export const CHANNEL_ENDPOINT_OVERRIDE_FORMATS: ChannelEndpointOverrideKey[] = [
 	"openai",
 	"responses",
 	"anthropic",
+	"gemini",
 ];
 
 /** API 格式展示名（渠道表单 chip / 列表与监控徽章共用） */
@@ -77,6 +84,7 @@ export const formatLabels: Record<ChannelApiFormat, string> = {
 	anthropic: "Anthropic",
 	custom: "Custom",
 	responses: "Responses",
+	gemini: "Gemini",
 };
 
 /** API 格式徽章配色（与 formatLabels 同 key 共用） */
@@ -85,6 +93,7 @@ export const formatBadgeColors: Record<ChannelApiFormat, string> = {
 	anthropic: "border-orange-100 bg-orange-50 text-orange-600",
 	custom: "border-purple-100 bg-purple-50 text-purple-600",
 	responses: "border-teal-100 bg-teal-50 text-teal-600",
+	gemini: "border-emerald-100 bg-emerald-50 text-emerald-600",
 };
 
 export const initialTokenForm: TokenForm = {

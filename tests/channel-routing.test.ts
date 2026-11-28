@@ -47,8 +47,8 @@ describe("inboundProtocolForPath", () => {
 
 describe("selectTargetFormat — single-format behavior-preservation matrix", () => {
 	/**
-	 * 4 格式 × 4 协议 = 16 格逐一断言。每格等价于既有路由结果（任务
-	 * 10-27-responses-anthropic-pivot 起 16 格中仅 2 格翻转：斜边从
+	 * 5 格式 × 4 协议 = 20 格逐一断言。原 4 格式 16 格等价于既有路由结果
+	 * （任务 10-27-responses-anthropic-pivot 起 16 格中仅 2 格翻转：斜边从
 	 * 「无转换排除」变为经 chat 枢纽的 pivot 兜底目标，其余 14 格不变）：
 	 *   - chat 入站全格式可服务（openai 直通 / responses·anthropic 转换 /
 	 *     custom 原样）；
@@ -57,6 +57,9 @@ describe("selectTargetFormat — single-format behavior-preservation matrix", ()
 	 *   - anthropic 入站对称（responses 经 chat pivot）；
 	 *   - passthrough 与旧 allowedFormatsForPath 非 chat 分支一致（anthropic
 	 *     仍排除——透传域无转换边）。
+	 * gemini 行（任务 11-06-gemini-outbound-format，design D4）：A 档只有
+	 * 出站目标、无 gemini 入站——chat 入站单跳、responses / anthropic 入站
+	 * 经 chat 枢纽两跳兜底位、passthrough 排除（无透传/转换边）。
 	 */
 	const EXPECTED: Record<ChannelApiFormat, Record<InboundProtocol, ChannelApiFormat | null>> = {
 		openai: {
@@ -75,6 +78,12 @@ describe("selectTargetFormat — single-format behavior-preservation matrix", ()
 			chat: "anthropic",
 			responses: "anthropic",
 			anthropic: "anthropic",
+			passthrough: null,
+		},
+		gemini: {
+			chat: "gemini",
+			responses: "gemini",
+			anthropic: "gemini",
 			passthrough: null,
 		},
 		custom: {
@@ -162,9 +171,38 @@ describe("selectTargetFormat — multi-format preference matrix", () => {
 		// 仅声明 anthropic：passthrough 入站排除（透传域无转换边）；
 		// responses 入站自 pivot 起可服务（见上方偏好序用例）
 		expect(selectTargetFormat(["anthropic"], "passthrough")).toBeNull();
+		// 仅声明 gemini：passthrough 入站同样排除（偏好序数组未插 gemini）
+		expect(selectTargetFormat(["gemini"], "passthrough")).toBeNull();
 		// 仅声明 responses：anthropic 入站自 pivot 起可服务
 		expect(selectTargetFormat(["responses"], "anthropic")).toBe("responses");
 		expect(selectTargetFormat(["responses"], "passthrough")).toBe("responses");
+	});
+
+	it("gemini sits after anthropic and before custom in the chat / responses / anthropic orders (design D4)", () => {
+		// 仅 gemini + custom：gemini 恒先于 custom（custom 仅防御性兜底）
+		const withCustom: ChannelApiFormat[] = ["custom", "gemini"];
+		expect(selectTargetFormat(withCustom, "chat")).toBe("gemini");
+		expect(selectTargetFormat(withCustom, "responses")).toBe("gemini");
+		expect(selectTargetFormat(withCustom, "anthropic")).toBe("gemini");
+		expect(selectTargetFormat(withCustom, "passthrough")).toBe("custom");
+		// anthropic 先于 gemini（三条可服务序均为 … > anthropic > gemini > custom）
+		const withAnthropic: ChannelApiFormat[] = ["gemini", "anthropic"];
+		expect(selectTargetFormat(withAnthropic, "chat")).toBe("anthropic");
+		expect(selectTargetFormat(withAnthropic, "responses")).toBe("anthropic");
+		expect(selectTargetFormat(withAnthropic, "anthropic")).toBe("anthropic");
+		expect(selectTargetFormat(withAnthropic, "passthrough")).toBeNull();
+	});
+
+	it("single-hop targets always win over the gemini two-hop path (AC4)", () => {
+		// 声明顺序无关：偏好序而非声明序决定目标
+		const openaiFirst: ChannelApiFormat[] = ["gemini", "openai"];
+		expect(selectTargetFormat(openaiFirst, "chat")).toBe("openai");
+		expect(selectTargetFormat(openaiFirst, "responses")).toBe("openai");
+		expect(selectTargetFormat(openaiFirst, "anthropic")).toBe("openai");
+		const responsesOnly: ChannelApiFormat[] = ["gemini", "responses"];
+		expect(selectTargetFormat(responsesOnly, "chat")).toBe("responses");
+		expect(selectTargetFormat(responsesOnly, "responses")).toBe("responses");
+		expect(selectTargetFormat(responsesOnly, "anthropic")).toBe("responses");
 	});
 
 	it("defensively prefers openai over custom if a custom combination ever leaked through", () => {

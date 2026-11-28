@@ -162,6 +162,8 @@ playground.post("/chat", async (c) => {
 							!isStream &&
 							response.body &&
 							channel.api_format !== "custom" &&
+							// gemini 目标同 custom 排除（design D10）：引擎对其仅头生效，不进聚合器
+							channel.api_format !== "gemini" &&
 							isStreamForcingPreset(channel.disguise_preset)
 						) {
 							upstream = await aggregateUpstreamStream(

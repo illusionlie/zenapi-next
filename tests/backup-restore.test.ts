@@ -9,6 +9,10 @@ import {
 	parseApiFormats,
 	parseEndpointOverrides,
 } from "../apps/worker/src/services/channel-types";
+import {
+	invalidOverridesError,
+	validateBackupChannelEntry,
+} from "../apps/worker/src/services/channel-validation";
 
 /**
  * 配置一键备份导出/导入（task 10-26-config-backup-restore）：
@@ -355,6 +359,98 @@ describe("POST /api/backup/import — per-channel validation", () => {
 		);
 		expect(res.status).toBe(400);
 		expect((await jsonBody(res)).code).toBe("invalid_api_formats");
+	});
+
+	// 任务 11-06-gemini-outbound-format S1 补漏：备份导入专用白名单漏了
+	// gemini，镜像列为 gemini 的渠道让整份导入 400 invalid_backup_channel。
+	it("validateBackupChannelEntry accepts a gemini-only channel (mirror = gemini)", () => {
+		const entry = makeRichChannel({
+			id: "ch_gemini",
+			name: "gemini-only",
+			base_url: "https://generativelanguage.googleapis.com/v1beta",
+			api_format: "gemini",
+			api_formats: '["gemini"]',
+			endpoint_overrides: null,
+		});
+		const result = validateBackupChannelEntry(entry, 0);
+		expect(result.ok).toBe(true);
+		// JSON 列原串回写（字节保真），镜像保留
+		expect(result.ok && result.value.api_format).toBe("gemini");
+		expect(result.ok && result.value.api_formats).toBe('["gemini"]');
+	});
+
+	it("validateBackupChannelEntry accepts an [openai, gemini] channel with a gemini endpoint override", () => {
+		const entry = makeRichChannel({
+			id: "ch_mixed",
+			name: "openai-gemini",
+			api_format: "openai",
+			api_formats: '["openai","gemini"]',
+			endpoint_overrides: '{"gemini":"https://relay.example.com/v1beta"}',
+		});
+		const result = validateBackupChannelEntry(entry, 1);
+		expect(result.ok).toBe(true);
+		expect(result.ok && result.value.endpoint_overrides).toBe(
+			'{"gemini":"https://relay.example.com/v1beta"}',
+		);
+	});
+
+	it("imports a backup holding gemini channels instead of failing the whole import", async () => {
+		const { env, batches } = makeEnv();
+		const res = await backupApp.request(
+			"/import",
+			postInit(
+				payloadWithChannels([
+					makeRichChannel({
+						id: "ch_gemini",
+						name: "gemini-only",
+						base_url: "https://generativelanguage.googleapis.com/v1beta",
+						api_format: "gemini",
+						api_formats: '["gemini"]',
+						endpoint_overrides: null,
+					}),
+					makeRichChannel({
+						id: "ch_mixed",
+						name: "openai-gemini",
+						api_format: "openai",
+						api_formats: '["openai","gemini"]',
+						endpoint_overrides: '{"gemini":"https://relay.example.com/v1beta"}',
+					}),
+				]),
+			),
+			env,
+		);
+		expect(res.status).toBe(200);
+		const body = await jsonBody(res);
+		expect(body.ok).toBe(true);
+		expect(body.imported).toEqual({
+			channels: 2,
+			model_aliases: 0,
+			channel_model_aliases: 0,
+			settings: 0,
+		});
+		// 单次 batch 原子写入，两条渠道 INSERT 的镜像与原串齐全
+		expect(batches).toHaveLength(1);
+		const inserts = batches[0]
+			.filter((s) => s.sql.startsWith("INSERT INTO channels"))
+			.map((s) => ({ id: s.args[0], mirror: s.args[14], formats: s.args[15] }));
+		expect(inserts).toEqual([
+			{
+				id: "ch_gemini",
+				mirror: "gemini",
+				formats: '["gemini"]',
+			},
+			{
+				id: "ch_mixed",
+				mirror: "openai",
+				formats: '["openai","gemini"]',
+			},
+		]);
+	});
+
+	it("the endpoint_overrides whitelist message names gemini", () => {
+		expect(invalidOverridesError("unknown_key").message).toContain(
+			"{openai, responses, anthropic, gemini}",
+		);
 	});
 
 	it("rejects an invalid endpoint_overrides value with located message", async () => {

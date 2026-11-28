@@ -5,6 +5,7 @@ import {
 	genOpencodeRequestId,
 	genOpencodeSessionId,
 	injectSystemPromptAnthropic,
+	injectSystemPromptGemini,
 	injectSystemPromptOpenAI,
 	injectSystemPromptResponses,
 	parseDisguiseHeaders,
@@ -132,6 +133,81 @@ describe("injectSystemPromptAnthropic", () => {
 		const empty: Record<string, unknown> = { system: "keep" };
 		injectSystemPromptAnthropic(empty, "");
 		expect(empty.system).toBe("keep");
+	});
+});
+
+describe("injectSystemPromptGemini (task 11-06, design §3.1 gemini branch)", () => {
+	// the exact shape openaiToGeminiRequest emits for systemInstruction
+	const PROMPT_ALONE = { parts: [{ text: PROMPT }] };
+
+	it("sets the converter's shape when unset / null / empty", () => {
+		const unset: Record<string, unknown> = {};
+		injectSystemPromptGemini(unset, PROMPT);
+		expect(unset.systemInstruction).toEqual(PROMPT_ALONE);
+
+		const nullish: Record<string, unknown> = { systemInstruction: null };
+		injectSystemPromptGemini(nullish, PROMPT);
+		expect(nullish.systemInstruction).toEqual(PROMPT_ALONE);
+
+		const empty: Record<string, unknown> = { systemInstruction: "" };
+		injectSystemPromptGemini(empty, PROMPT);
+		expect(empty.systemInstruction).toEqual(PROMPT_ALONE);
+
+		// an empty parts array is "present": the prompt is its only part
+		const noParts: Record<string, unknown> = { systemInstruction: { parts: [] } };
+		injectSystemPromptGemini(noParts, PROMPT);
+		expect(noParts.systemInstruction).toEqual(PROMPT_ALONE);
+	});
+
+	it("prepends the prompt part ahead of existing parts without touching the caller's array", () => {
+		const originalPart = { text: "be nice" };
+		const original = [originalPart];
+		const body: Record<string, unknown> = {
+			systemInstruction: { parts: original },
+		};
+		injectSystemPromptGemini(body, PROMPT);
+		expect(body.systemInstruction).toEqual({
+			parts: [{ text: PROMPT }, originalPart],
+		});
+		// original array untouched (no in-place unshift → no retry leak)
+		expect(original).toEqual([originalPart]);
+		// the result is a fresh array, not the caller's
+		expect((body.systemInstruction as { parts: unknown[] }).parts).not.toBe(original);
+	});
+
+	it("keeps sibling fields of an existing systemInstruction object", () => {
+		const body: Record<string, unknown> = {
+			systemInstruction: { role: "user", parts: [{ text: "be nice" }] },
+		};
+		injectSystemPromptGemini(body, PROMPT);
+		expect(body.systemInstruction).toEqual({
+			role: "user",
+			parts: [{ text: PROMPT }, { text: "be nice" }],
+		});
+	});
+
+	it("concats ahead of an existing string shorthand and keeps it a string", () => {
+		const body: Record<string, unknown> = { systemInstruction: "be nice" };
+		injectSystemPromptGemini(body, PROMPT);
+		expect(body.systemInstruction).toBe(`${PROMPT}\n\nbe nice`);
+	});
+
+	it("leaves unknown shapes untouched and no-ops on an empty prompt", () => {
+		for (const systemInstruction of [
+			42,
+			[{ text: "top-level array" }],
+			{ text: "object without parts" },
+			{ parts: "not-an-array" },
+		]) {
+			const body: Record<string, unknown> = { systemInstruction };
+			const before = JSON.stringify(body);
+			injectSystemPromptGemini(body, PROMPT);
+			expect(JSON.stringify(body)).toBe(before);
+		}
+
+		const kept: Record<string, unknown> = {};
+		injectSystemPromptGemini(kept, "");
+		expect(kept).toEqual({});
 	});
 });
 

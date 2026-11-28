@@ -61,7 +61,13 @@ describe("normalizeApiFormats", () => {
 		});
 
 		it("accepts every whitelisted format", () => {
-			for (const format of ["openai", "responses", "anthropic", "custom"]) {
+			for (const format of [
+				"openai",
+				"responses",
+				"anthropic",
+				"gemini",
+				"custom",
+			]) {
 				expect(normalizeApiFormats([format])).toEqual({
 					ok: true,
 					value: [format],
@@ -83,13 +89,24 @@ describe("normalizeApiFormats", () => {
 	});
 
 	describe("canonical order", () => {
-		it("sorts output to [openai, responses, anthropic] regardless of input order", () => {
+		it("sorts output to [openai, responses, anthropic, gemini] regardless of input order", () => {
 			expect(normalizeApiFormats(["anthropic", "responses", "openai"])).toEqual(
 				{ ok: true, value: ["openai", "responses", "anthropic"] },
 			);
 			expect(normalizeApiFormats(["responses", "anthropic"])).toEqual({
 				ok: true,
 				value: ["responses", "anthropic"],
+			});
+			// gemini 插位：anthropic 后、custom 前（规范序第 4 位）
+			expect(
+				normalizeApiFormats(["gemini", "anthropic", "responses", "openai"]),
+			).toEqual({
+				ok: true,
+				value: ["openai", "responses", "anthropic", "gemini"],
+			});
+			expect(normalizeApiFormats(["gemini", "anthropic"])).toEqual({
+				ok: true,
+				value: ["anthropic", "gemini"],
 			});
 		});
 	});
@@ -112,6 +129,10 @@ describe("normalizeApiFormats", () => {
 				reason: "custom_exclusive",
 			});
 			expect(normalizeApiFormats(["custom", "responses"])).toEqual({
+				ok: false,
+				reason: "custom_exclusive",
+			});
+			expect(normalizeApiFormats(["custom", "gemini"])).toEqual({
 				ok: false,
 				reason: "custom_exclusive",
 			});
@@ -159,6 +180,32 @@ describe("parseApiFormats", () => {
 				api_format: "custom",
 			};
 			expect(parseApiFormats(objRow)).toEqual(["custom"]);
+		});
+
+		it("keeps gemini in the stored array and in the mirror fallback", () => {
+			// 读侧白名单随 union 扩展：gemini 存量声明不再被过滤掉
+			const row: ApiFormatsSource = {
+				api_formats: '["gemini","openai"]',
+				api_format: "openai",
+			};
+			expect(parseApiFormats(row)).toEqual(["gemini", "openai"]);
+			const mirrorRow: ApiFormatsSource = {
+				api_formats: null,
+				api_format: "gemini",
+			};
+			expect(parseApiFormats(mirrorRow)).toEqual(["gemini"]);
+		});
+
+		it("rollback shape: a stored array holding only a non-whitelisted format (mirror too) falls back to [\"openai\"]", () => {
+			// 代码 revert 后存量渠道残留的 ["gemini"]（镜像列同为 "gemini"）走的
+			// 就是这条路：tier 1 过滤后为空 → tier 2 镜像同在白名单外 → tier 3
+			// 历史默认，fail-open 可路由（任务 11-06 design D12）。本树内 gemini
+			// 在白名单里，「已 revert 的白名单」无法原样执行，用未知名等价代餐。
+			const row: ApiFormatsSource = {
+				api_formats: '["vendorx"]',
+				api_format: "vendorx" as ApiFormatsSource["api_format"],
+			};
+			expect(parseApiFormats(row)).toEqual(["openai"]);
 		});
 	});
 

@@ -28,15 +28,20 @@ import {
 	anthropicToOpenaiResponse,
 	anthropicToResponsesResponse,
 	createAnthropicToOpenaiStreamTransform,
+	createGeminiToOpenaiStreamTransform,
 	createOpenaiToResponsesStreamTransform,
 	createResponsesToChatStreamTransform,
+	geminiToOpenaiResponse,
+	geminiToResponsesResponse,
 	normalizeChatDeveloperRole,
 	normalizeResponsesDeveloperRole,
 	openaiToAnthropicRequest,
+	openaiToGeminiRequest,
 	openaiToResponsesRequest,
 	openaiToResponsesResponse,
 	responsesToAnthropicRequest,
 	responsesToChatResponse,
+	responsesToGeminiRequest,
 	responsesToOpenaiRequest,
 } from "../services/format-converter";
 import {
@@ -65,6 +70,7 @@ import {
 import { recordUsage } from "../services/usage";
 import {
 	injectSystemPromptAnthropic,
+	injectSystemPromptGemini,
 	injectSystemPromptOpenAI,
 	injectSystemPromptResponses,
 } from "../utils/client-disguise";
@@ -177,6 +183,47 @@ const STRIPPED_CLIENT_HEADERS = [
 ] as const;
 
 /**
+ * 载体来源卫生（任务 11-06 design D13「载体来源」）：chat assistant 消息上的内部
+ * 字段 `thought_signature` 是网关自有——只有 anthropicToGeminiRequest
+ * （anthropic-proxy.ts）在两跳之间挂它。chat 入站客户端可以把同名键放进自己的
+ * `messages[]`，让 openaiToGeminiRequest 把伪造的「真实签名」回放到上游请求、
+ * 并回写外来 functionCall / functionResponse id。buildChannelRequest 的 gemini
+ * 分支在转换前调用本函数剥离。
+ *
+ * `parsedBody` 及其 `messages` 数组跨重试轮 / 跨渠道共享——此处绝不原地修改。
+ * 仅当至少一条消息带该键时才构建剥离后的浅拷贝；否则原样返回调用方对象
+ * （同一引用、零分配）。
+ */
+function stripClientThoughtSignatures(
+	parsedBody: Record<string, unknown>,
+): Record<string, unknown> {
+	const messages = parsedBody.messages;
+	if (!Array.isArray(messages)) {
+		return parsedBody;
+	}
+	const carriesCarrier = (
+		message: unknown,
+	): message is Record<string, unknown> =>
+		message !== null &&
+		typeof message === "object" &&
+		"thought_signature" in message;
+	if (!messages.some(carriesCarrier)) {
+		return parsedBody;
+	}
+	return {
+		...parsedBody,
+		messages: messages.map((message) => {
+			if (!carriesCarrier(message)) {
+				return message;
+			}
+			const sanitized = { ...message };
+			delete sanitized.thought_signature;
+			return sanitized;
+		}),
+	};
+}
+
+/**
  * Builds per-channel fetch target and body based on channel api_format.
  * Returns the target URL, headers, and request body.
  * `channel.api_format` is the selected **target format**: the proxy /
@@ -188,7 +235,8 @@ const STRIPPED_CLIENT_HEADERS = [
  * 预设头 → 伪装头 → 渠道级）。disguisePrompt 为渠道伪装系统提示词（design §3.1 矩阵）：
  * openai 透传仅 chat 入站注入（messages 为数组时，mutate 后重新 stringify）；
  * openai 目标 + /v1/responses 入站在转换后的 chat 体 messages 注入；
- * anthropic / responses 分支转换完成后注入；/v1/responses 透传注入
+ * anthropic / responses / gemini 分支转换完成后注入（gemini 落
+ * systemInstruction）；/v1/responses 透传注入
  * instructions；custom 分支不解释 body 仅注入头。
  * normalizeDeveloperRole 为设置开关（normalize_developer_role，默认 false）：
  * 仅作用于 openai 协议族两处裸透传（chat 透传的 messages / responses 原生
@@ -202,7 +250,8 @@ const STRIPPED_CLIENT_HEADERS = [
  * 经 applyHeaderPolicy 第 5 参注入（预设层已求值、字面值不解释模板；顺序保证
  * 全局剔除可删预设头、全局注入不覆盖预设头、伪装 / custom 可覆盖预设）；body
  * 合规（工具注入 + 非流客户端强制上游流式）按 design D5 接线表在副本 / 转换
- * 产物上 transform——custom 目标仅头生效不解释 body，裸透传 gate 并入预设且
+ * 产物上 transform——custom / gemini 目标仅头生效不解释 body（gemini 见任务
+ * 11-06 design D10），裸透传 gate 并入预设且
  * transform 无修改、无其他动作时回退 requestText（零重序列化，不重序列化即
  * 不落任何副本）。
  */
@@ -292,6 +341,76 @@ export function buildChannelRequest(
 			);
 		}
 		return { target, headers, body: JSON.stringify(anthropicBody) };
+	}
+
+	if (apiFormat === "gemini") {
+		// Gemini generateContent target (task 11-06-gemini-outbound-format,
+		// design D3). base_url keeps its version path (e.g. /v1beta) — the
+		// openai-class rule of resolveEndpointBaseUrl, never the /v1-stripping
+		// one the anthropic branch uses above.
+		const baseUrl = resolveEndpointBaseUrl(channel, "gemini");
+		// The model is a URL path segment here (never a body / query field).
+		// parsedBody is the per-channel copy whose model is already
+		// alias-resolved (channel/model routing + per-channel alias).
+		const model = encodeURIComponent(String(parsedBody?.model ?? ""));
+		// `alt=sse` ONLY on the streaming URL: the stream intent is expressed
+		// by the endpoint, never by a body field.
+		const target = cfSafeUrl(
+			isStream
+				? `${baseUrl}/models/${model}:streamGenerateContent?alt=sse`
+				: `${baseUrl}/models/${model}:generateContent`,
+		);
+		headers.set("x-goog-api-key", String(effectiveKey));
+		headers.set("content-type", "application/json");
+		// Gemini authenticates with x-goog-api-key only. The client's
+		// Authorization never goes upstream (design D3, same stripping as the
+		// anthropic branch); a client-supplied x-api-key is dropped too — the
+		// sibling branches overwrite it with the upstream key because their
+		// upstreams read it, Gemini does not, so here it would only forward a
+		// client credential verbatim. The header policy below can still add
+		// one back explicitly (custom / disguise / preset / global inject).
+		headers.delete("Authorization");
+		headers.delete("x-api-key");
+		applyHeaderPolicy(
+			headers,
+			headerPolicy,
+			channel.custom_headers_json,
+			channel.disguise_headers_json,
+			preset?.headers,
+		);
+
+		// /v1/responses inbound + gemini target (responses↔gemini pivot via the
+		// chat hub: responsesToOpenaiRequest → openaiToGeminiRequest); chat
+		// inbound keeps the single hop. The final upstream body is
+		// gemini-shaped: the chat-only stream_options.include_usage injection
+		// never applies (the converter emits whitelisted fields only), and the
+		// gemini stream carries usageMetadata on its own frames.
+		const responsesInbound = targetPath
+			.toLowerCase()
+			.startsWith("/v1/responses");
+		// 载体来源卫生（design D13）：转换前剥离 chat 入站客户端自带在 messages[]
+		// 上的 `thought_signature`——只有 anthropicToGeminiRequest 可以触发真实
+		// 签名回放（及其前提的上游 id 回写）。浅拷贝，共享的 parsedBody 不动。
+		// responses 入站的 input item 字段本就被 responsesToOpenaiRequest 白名单
+		// 化（多余字段到不了 chat messages），同一剥离点顺带覆盖、无副作用。
+		const geminiBody = parsedBody
+			? responsesInbound
+				? responsesToGeminiRequest(stripClientThoughtSignatures(parsedBody))
+				: openaiToGeminiRequest(stripClientThoughtSignatures(parsedBody))
+			: {};
+		// The preset never transforms the body for a gemini target (design
+		// D10): the engine returns a noop transformBody here, so there is no
+		// call site — the chat-shaped tool injection and the stream:true
+		// rewrite do not fit a gemini body, and the response-side aggregator
+		// has no gemini protocol branch. Preset headers still ride
+		// applyHeaderPolicy above.
+		// Disguise prompt (design §3.1): injected after conversion — the
+		// converted body is fresh per call, so mutating it cannot leak across
+		// retry rounds or channels.
+		if (disguisePrompt && parsedBody) {
+			injectSystemPromptGemini(geminiBody, disguisePrompt);
+		}
+		return { target, headers, body: JSON.stringify(geminiBody) };
 	}
 
 	if (apiFormat === "responses") {
@@ -555,7 +674,12 @@ export function buildChannelRequest(
  * - anthropic target + /v1/responses inbound → Anthropic→chat→Responses pivot
  *   (streaming pipes both transforms in series; the intermediate chat stream
  *   never hits the wire)
+ * - gemini target + chat inbound → Gemini→chat conversion
+ * - gemini target + /v1/responses inbound → Gemini→chat→Responses pivot
+ *   (same series wiring as the anthropic pivot)
  * Responses-native (/v1/responses target) and passthrough paths return as-is.
+ * A non-ok response is returned untouched by every converted branch (the
+ * caller reads the upstream error text for its usage row).
  */
 export async function convertResponse(
 	channel: ChannelRecord,
@@ -650,6 +774,51 @@ export async function convertResponse(
 			});
 		}
 		const openaiData = anthropicToOpenaiResponse(anthropicData);
+		return new Response(JSON.stringify(openaiData), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		});
+	}
+
+	if (apiFormat === "gemini" && response.ok) {
+		// Gemini target (task 11-06-gemini-outbound-format, design D6 / D7 /
+		// D2): the upstream body reaches the chat hub first — the `alt=sse`
+		// stream through createGeminiToOpenaiStreamTransform, a JSON body
+		// through geminiToOpenaiResponse. /v1/responses inbound composes the
+		// second hop on top (chat → Responses), the same wiring as the
+		// anthropic pivot above; chat inbound keeps the single hop. Neither
+		// inbound passes emitThoughtSignatures — the thought-signature carrier
+		// exists for anthropic inbound only (design D13), so these chunk
+		// streams stay byte-clean.
+		const responsesInbound = inboundPath
+			.toLowerCase()
+			.startsWith("/v1/responses");
+		if (isStream && response.body) {
+			const transform = createGeminiToOpenaiStreamTransform();
+			const transformed = responsesInbound
+				? response.body
+						.pipeThrough(transform)
+						.pipeThrough(createOpenaiToResponsesStreamTransform())
+				: response.body.pipeThrough(transform);
+			return new Response(transformed, {
+				status: response.status,
+				headers: {
+					"content-type": "text/event-stream",
+					"cache-control": "no-cache",
+					connection: "keep-alive",
+				},
+			});
+		}
+
+		const geminiData = (await response.json()) as Record<string, unknown>;
+		if (responsesInbound) {
+			const responsesData = geminiToResponsesResponse(geminiData);
+			return new Response(JSON.stringify(responsesData), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}
+		const openaiData = geminiToOpenaiResponse(geminiData);
 		return new Response(JSON.stringify(openaiData), {
 			status: 200,
 			headers: { "content-type": "application/json" },
@@ -926,7 +1095,9 @@ proxy.all("/*", tokenAuth, async (c) => {
 	// 位于路由矩阵 / stream_only 过滤之后：客户端非流式但渠道预设强制上游流式
 	// （forceUpstreamStream）时，上游真流式才有 usage 尾 chunk 可解析，注入
 	// 条件须看最终候选池是否含强制流式预设的渠道；custom 目标预设不解释
-	// body、不强制流式，予以排除。纯流式客户端路径与既有行为一致——候选池
+	// body、不强制流式，予以排除；gemini 目标同款排除（design D10——预设引擎
+	// 对 gemini 仅头生效，上游 body 永不为流式，最终上游体也不是 chat 形状）。
+	// 纯流式客户端路径与既有行为一致——候选池
 	// 判定仅在 !isStream 时求值；注入在 model 改写之后执行，此处 stringify
 	// 的 requestText 已含别名解析后的 model，后续逐渠道别名拷贝展开同一
 	// parsedBody 自然携带注入结果。
@@ -937,7 +1108,9 @@ proxy.all("/*", tokenAuth, async (c) => {
 		!isStream &&
 		candidates.some(
 			(ch) =>
-				ch.api_format !== "custom" && isStreamForcingPreset(ch.disguise_preset),
+				ch.api_format !== "custom" &&
+				ch.api_format !== "gemini" &&
+				isStreamForcingPreset(ch.disguise_preset),
 		);
 	if (
 		(isStream || upstreamForcedStream) &&
@@ -1079,11 +1252,14 @@ proxy.all("/*", tokenAuth, async (c) => {
 						// 行为变化。原 SSE body 由聚合器消费，聚合产物是新
 						// Response，后续 clone 的错误/usage 路径不受单次消费影响；
 						// 客户端流式请求不进此分支，流式路径结构不变。
+						// gemini 目标同 custom 排除（design D10）：预设引擎对其
+						// 仅头生效，上游回的是非流 JSON，不进聚合器。
 						let upstream = response;
 						if (
 							!isStream &&
 							response.body &&
 							channel.api_format !== "custom" &&
+							channel.api_format !== "gemini" &&
 							isStreamForcingPreset(channel.disguise_preset)
 						) {
 							upstream = await aggregateUpstreamStream(

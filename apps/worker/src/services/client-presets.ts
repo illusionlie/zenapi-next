@@ -74,8 +74,9 @@ export function applyClientPreset(
  * stream_options.include_usage 预注入判定用，design D5）：上游真流式才有
  * usage 尾 chunk 可解析。只认会置 forceUpstreamStream 的已知预设；NULL /
  * 未知 ID → false。custom 目标的例外（不强制流式）由调用方结合渠道目标
- * 格式自行排除——本函数只看预设身份，不含请求上下文。新增会强制流式的
- * 预设时同步更新此处。
+ * 格式自行排除——本函数只看预设身份，不含请求上下文。gemini 目标同理
+ * （design D10：引擎对其恒返回 forceUpstreamStream: false，body 永不被改写
+ * 为流式）。新增会强制流式的预设时同步更新此处。
  */
 export function isStreamForcingPreset(
 	presetId: string | null | undefined,
@@ -91,7 +92,12 @@ function applyOpencodeZenV1(ctx: PresetRequestContext): AppliedPreset {
 	const identity = deriveIdentity(ctx.parsedBody);
 	// custom 目标：协议未知不解释 body —— headers 照发（与伪装头对 custom
 	// 生效的现状一致），不强制流式、transform no-op（D2/D5）
-	if (ctx.targetFormat === "custom") {
+	// gemini 目标走同一条「仅头生效」分支（任务 11-06 design D10）：下面的
+	// chat 路径会对非流客户端恒置 forceUpstreamStream，并注入 chat 形状的工具
+	// 定义——两者落到 gemini 形状的 body 上都是错的，且响应侧聚合器没有 gemini
+	// 协议分支（会按缺省 chat 协议解析 gemini SSE）。守卫放在引擎层，不依赖
+	// 每个调用点记得排除；UA 沿用 chat 段（与 custom 同值）。
+	if (ctx.targetFormat === "custom" || ctx.targetFormat === "gemini") {
 		return {
 			headers: buildOpencodeV1Headers("custom", identity, ctx.parsedBody),
 			forceUpstreamStream: false,

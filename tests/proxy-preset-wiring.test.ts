@@ -13,6 +13,8 @@ import type { ChannelRecord } from "../apps/worker/src/services/channels";
  *   相同指纹（会话/消息 ID、UA）。
  * - anthropic-proxy 路径（AC9）附带一条透传分支冒烟：预设头 + 强制聚合在
  *   独立 attempt 循环同样生效。
+ * - design D10（任务 11-06-gemini-outbound-format）：playground / test-model 的
+ *   聚合判定对 gemini 目标对称排除（与 proxy.ts 同款）。
  */
 
 function makeChannel(
@@ -471,5 +473,114 @@ describe("AC11 — three callers render the same fingerprint for identical input
 		expect(uas[0]).toBe(
 			"opencode/1.19.3 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14",
 		);
+	});
+});
+
+// --- design D10（任务 11-06-gemini-outbound-format）：gemini 目标 × 强制流式预设 ---
+// playground / test-model 两处聚合判定与 proxy.ts 对称排除 gemini。引擎层
+// fail-safe 已保证 gemini 目标不被改写为流式，而 JSON 上游经聚合器入口也会
+// 原样放行——要让「未聚合」可观测，上游回一个 content-type 标成
+// text/event-stream 的裸 gemini JSON：进了聚合器（缺省 chat 协议、无 data:
+// 行）正文就被吞成空 completion；不进聚合器则 convertResponse 原样读出。
+
+const GEMINI_PRESET_BASE = "https://generativelanguage.example/v1beta";
+
+/** A gemini generateContent JSON whose content-type is mislabelled as a stream. */
+function geminiJsonLabelledSse(): Response {
+	return new Response(
+		JSON.stringify({
+			candidates: [
+				{
+					content: { role: "model", parts: [{ text: "Hello!" }] },
+					finishReason: "STOP",
+					index: 0,
+				},
+			],
+			usageMetadata: {
+				promptTokenCount: 5,
+				candidatesTokenCount: 3,
+				totalTokenCount: 8,
+			},
+			modelVersion: "gemini-test",
+		}),
+		{ status: 200, headers: { "content-type": "text/event-stream" } },
+	);
+}
+
+describe("design D10 — playground / test-model: a gemini target with a forcing preset is never aggregated", () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	it("playground: the non-stream :generateContent answer reaches the client intact", async () => {
+		const fetchMock = vi.fn(async () => geminiJsonLabelledSse());
+		vi.stubGlobal("fetch", fetchMock);
+		const harness = makeEnv([
+			makeChannel({
+				base_url: GEMINI_PRESET_BASE,
+				api_format: "gemini",
+				disguise_preset: "opencode_zen_v1",
+			}),
+		]);
+		const res = await playgroundApp.request(
+			"/chat",
+			{
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					model: "test-model",
+					messages: [{ role: "user", content: "hi" }],
+					stream: false,
+				}),
+			},
+			harness.env,
+		);
+		expect(res.status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		const [target, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+		// the engine never forces a gemini target onto the streaming endpoint,
+		// and the preset itself is active
+		expect(target).toBe(`${GEMINI_PRESET_BASE}/models/test-model:generateContent`);
+		expect(JSON.parse(String(init.body))).not.toHaveProperty("stream");
+		expect((init.headers as Headers).get("x-opencode-client")).toBe("cli");
+		// had the aggregator run, this would be "" (the SSE-labelled body has no
+		// data: line to aggregate)
+		const body = (await res.json()) as {
+			choices: Array<{ message: { content: string } }>;
+		};
+		expect(body.choices[0].message.content).toBe("Hello!");
+	});
+
+	it("test-model: the gemini answer is reported as the model's reply", async () => {
+		const fetchMock = vi.fn(async () => geminiJsonLabelledSse());
+		vi.stubGlobal("fetch", fetchMock);
+		const harness = makeEnv([]);
+		const res = await channelsApp.request(
+			"/test-model",
+			{
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					base_url: GEMINI_PRESET_BASE,
+					api_key: "sk-channel",
+					api_format: "gemini",
+					model: "test-model",
+					text: "hi",
+					disguise_preset: "opencode_zen_v1",
+				}),
+			},
+			harness.env,
+		);
+		expect(res.status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		const [target, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(target).toBe(`${GEMINI_PRESET_BASE}/models/test-model:generateContent`);
+		expect(JSON.parse(String(init.body))).not.toHaveProperty("stream");
+		expect((init.headers as Headers).get("x-opencode-client")).toBe("cli");
+		// had the aggregator run, the emptied completion would surface here as
+		// its JSON text (parseModelTestResponse falls back to the raw body)
+		const outcome = (await res.json()) as { ok: boolean; content: string };
+		expect(outcome.ok).toBe(true);
+		expect(outcome.content).toBe("Hello!");
 	});
 });

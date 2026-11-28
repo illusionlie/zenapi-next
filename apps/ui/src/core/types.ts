@@ -1,4 +1,9 @@
-export type ChannelApiFormat = "openai" | "anthropic" | "custom" | "responses";
+export type ChannelApiFormat =
+	| "openai"
+	| "anthropic"
+	| "custom"
+	| "responses"
+	| "gemini";
 
 export type Channel = {
 	id: string;

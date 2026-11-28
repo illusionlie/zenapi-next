@@ -702,6 +702,8 @@ channels.post("/test-model", async (c) => {
 			if (
 				response.body &&
 				channelLike.api_format !== "custom" &&
+				// gemini 目标同 custom 排除（design D10）：引擎对其仅头生效，不进聚合器
+				channelLike.api_format !== "gemini" &&
 				isStreamForcingPreset(channelLike.disguise_preset)
 			) {
 				upstream = await aggregateUpstreamStream(

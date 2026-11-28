@@ -48,7 +48,12 @@ function makeChannel(
 }
 
 function presetHeaders(
-	targetFormat: "openai" | "responses" | "anthropic" | "custom",
+	targetFormat:
+		| "openai"
+		| "responses"
+		| "anthropic"
+		| "custom"
+		| "gemini",
 	parsedBody: Record<string, unknown> = CHAT_BODY,
 ): Record<string, string> {
 	const preset = applyClientPreset("opencode_zen_v1", {
@@ -83,6 +88,30 @@ describe("AC4 — UA segments per target format", () => {
 		expect(presetHeaders("custom")["User-Agent"]).toBe(
 			"opencode/1.19.3 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14",
 		);
+	});
+
+	// 任务 11-06 design D10：gemini 目标在预设引擎里走 custom 同款的「仅头生效」
+	// 分支——指纹头照常，UA 取 chat 段，anthropic-beta 永不出现。
+	it("gemini target carries the chat SDK segment and is header-identical to the custom target (design D10)", () => {
+		const gemini = presetHeaders("gemini");
+		expect(gemini["User-Agent"]).toBe(
+			"opencode/1.19.3 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14",
+		);
+		// same body → same derived identity → every header equals custom's
+		expect(gemini).toEqual(presetHeaders("custom"));
+		expect(Object.keys(gemini).sort()).toEqual([
+			"Accept",
+			"User-Agent",
+			"x-opencode-client",
+			"x-opencode-project",
+			"x-opencode-request",
+			"x-opencode-session",
+			"x-opencode-session-id",
+		]);
+		expect(gemini["x-opencode-session"]).toMatch(SES_SHAPE);
+		expect(gemini["x-opencode-request"]).toMatch(MSG_SHAPE);
+		// a body that would flag anthropic-beta on the anthropic target flags nothing here
+		expect(presetHeaders("gemini", ANTHROPIC_BODY)["anthropic-beta"]).toBeUndefined();
 	});
 });
 

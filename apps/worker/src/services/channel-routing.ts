@@ -26,16 +26,17 @@ export type InboundProtocol =
  * 偏好序规则（任务 10-27-responses-anthropic-pivot）：单跳优先于双跳——
  * 跳数越少失真越小、CPU 越省；openai(chat) 是最成熟的单跳兜底，恒排在
  * pivot（经 chat 枢纽的两跳转换）之前；pivot 恒为末位兜底。
- *   chat:        openai > responses > anthropic > custom（全格式单跳可服务）
- *   responses:   responses > openai > anthropic > custom（anthropic 经 chat pivot）
- *   anthropic:   anthropic > openai > responses > custom（responses 经 chat pivot）
- *   passthrough: openai > responses > custom（anthropic 排除——无透传/转换边）
+ *   chat:        openai > responses > anthropic > gemini > custom（全格式单跳可服务；
+ *                gemini 为原生 generateContent 目标，任务 11-06-gemini-outbound-format）
+ *   responses:   responses > openai > anthropic > gemini > custom（anthropic / gemini 经 chat pivot）
+ *   anthropic:   anthropic > openai > responses > gemini > custom（responses / gemini 经 chat pivot）
+ *   passthrough: openai > responses > custom（anthropic / gemini 排除——无透传/转换边）
  */
 const FORMAT_PREFERENCE: Record<InboundProtocol, readonly ChannelApiFormat[]> =
 	{
-		chat: ["openai", "responses", "anthropic", "custom"],
-		responses: ["responses", "openai", "anthropic", "custom"],
-		anthropic: ["anthropic", "openai", "responses", "custom"],
+		chat: ["openai", "responses", "anthropic", "gemini", "custom"],
+		responses: ["responses", "openai", "anthropic", "gemini", "custom"],
+		anthropic: ["anthropic", "openai", "responses", "gemini", "custom"],
 		passthrough: ["openai", "responses", "custom"],
 	};
 
@@ -86,10 +87,10 @@ export type EndpointBaseUrlSource = EndpointOverridesSource & {
  * 返回各消费分支「当前实际使用的形态」，无覆盖时与既有分支逻辑逐字节一致
  * （AC1 红线）：
  *   - anthropic:          normalizeBaseUrl(base_url)（剥尾斜杠 + 剥 /v1）
- *   - openai / responses: base_url.replace(/\/+$/, "")（保留版本路径）
+ *   - openai / responses / gemini: base_url.replace(/\/+$/, "")（保留版本路径）
  *   - custom:             base_url 原样（base_url 即完整 URL，不可覆盖）
  * 有覆盖时按同一消费语义规范化覆盖值：anthropic 覆盖走 normalizeBaseUrl，
- * openai/responses 覆盖仅去尾斜杠（保留用户声明的版本路径）。
+ * openai/responses/gemini 覆盖仅去尾斜杠（保留用户声明的版本路径）。
  * 代理 / anthropic 代理 / 探测的全部 URL 解析点共用，禁止自建推导。
  */
 export function resolveEndpointBaseUrl(

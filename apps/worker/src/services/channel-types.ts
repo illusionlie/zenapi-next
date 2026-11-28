@@ -1,6 +1,11 @@
 import { normalizeBaseUrl } from "../utils/url";
 
-export type ChannelApiFormat = "openai" | "anthropic" | "custom" | "responses";
+export type ChannelApiFormat =
+	| "openai"
+	| "anthropic"
+	| "custom"
+	| "responses"
+	| "gemini";
 
 export type ChannelRow = {
 	id: string;
@@ -20,7 +25,7 @@ export type ChannelRow = {
 	api_format: ChannelApiFormat;
 	// JSON 数组（能力声明）；api_format 为镜像列，存规范化数组首元素
 	api_formats: string | null;
-	// JSON 对象（每格式独立端点覆盖，键白名单 openai/responses/anthropic）；
+	// JSON 对象（每格式独立端点覆盖，键白名单 openai/responses/anthropic/gemini）；
 	// NULL = 全部格式走 base_url 推导
 	endpoint_overrides: string | null;
 	custom_headers_json?: string | null;
@@ -46,6 +51,7 @@ const API_FORMAT_WHITELIST: readonly ChannelApiFormat[] = [
 	"openai",
 	"responses",
 	"anthropic",
+	"gemini",
 	"custom",
 ];
 
@@ -57,6 +63,7 @@ const CANONICAL_ORDER: readonly ChannelApiFormat[] = [
 	"openai",
 	"responses",
 	"anthropic",
+	"gemini",
 	"custom",
 ];
 
@@ -121,8 +128,8 @@ export type NormalizeApiFormatsResult =
  *   - 白名单过滤（白名单外/非字符串元素剔除）+ 去重
  *   - 空 / 全非法 → !ok（格式声明不可为空）
  *   - custom 与其他格式组合 → !ok（custom 独占）
- *   - 通过则按规范序 [openai, responses, anthropic]（custom 单独）排序，
- *     保证镜像首元素确定
+ *   - 通过则按规范序 [openai, responses, anthropic, gemini]（custom 单独）
+ *     排序，保证镜像首元素确定
  */
 export function normalizeApiFormats(input: unknown): NormalizeApiFormatsResult {
 	if (!Array.isArray(input)) {
@@ -149,6 +156,7 @@ const ENDPOINT_OVERRIDE_KEYS: readonly EndpointOverrideKey[] = [
 	"openai",
 	"responses",
 	"anthropic",
+	"gemini",
 ];
 
 /** parseEndpointOverrides 的输入源：wire 形态是 TEXT 原始 JSON 字符串。 */
@@ -213,18 +221,18 @@ export type NormalizeEndpointOverridesResult =
  * 端点覆盖写侧校验与规范化（CRUD 契约的「设置/清除」态；字段级三态的
  * undefined → 保留现值由调用方在调用本函数前判定）。
  *   - 字段级 null → 清除全部（value: null）；非对象（数组/标量）→ not_object
- *   - 键白名单 {openai, responses, anthropic}：未知键显式拒绝（端点配置
- *     错配静默失效 = 请求打到错误上游，fail-fast，design D2）；custom 键
+ *   - 键白名单 {openai, responses, anthropic, gemini}：未知键显式拒绝（端点
+ *     配置错配静默失效 = 请求打到错误上游，fail-fast，design D2）；custom 键
  *     单独拒绝（base_url 即完整 URL，语义冲突，design D3）
  *   - 键对应格式必须在 declaredFormats（本次生效声明集：body 声明 ??
  *     DB 现值，由调用方解析后传入）内，否则 undeclared_format
  *   - 值：null / 空白串 → 删除该键（清除态）；非空白串必须以 http(s)://
  *     开头（含非字符串值），否则 invalid_url
  *   - 存储规范化（写前，与读侧 resolveEndpointBaseUrl 消费语义互逆）：
- *     anthropic 走 normalizeBaseUrl（剥尾斜杠 + 剥 /v1）；openai/responses
- *     仅 trim + 去尾斜杠（保留版本路径）
- *   - 结果对象键序按规范序 openai → responses → anthropic 排列（确定性）；
- *     规范化后为空对象 → NULL
+ *     anthropic 走 normalizeBaseUrl（剥尾斜杠 + 剥 /v1）；openai/responses/gemini
+ *     仅 trim + 去尾斜杠（保留版本路径，gemini 如 /v1beta）
+ *   - 结果对象键序按规范序 openai → responses → anthropic → gemini 排列
+ *     （确定性）；规范化后为空对象 → NULL
  */
 export function normalizeEndpointOverrides(
 	input: unknown,

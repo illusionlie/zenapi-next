@@ -71,6 +71,44 @@ export function injectSystemPromptAnthropic(
 }
 
 /**
+ * 向 Gemini 风格请求体前置注入伪装系统提示词(mutate 传入 body 的顶层
+ * systemInstruction 字段)。part 形态照 openaiToGeminiRequest 的产物
+ * (`{ parts: [{ text }] }`,任务 11-06 design §3.1):
+ * - 未设置 / null / 空串 → `{ parts: [{ text: prompt }] }`
+ * - `{ parts: [...] }` → 重新赋值新数组,prompt 的 text part 前置(原 parts 数组
+ *   不被原地修改、原 part 元素同一引用;对象上的其余字段如 role 原样保留)
+ * - string(Gemini API 亦接受的简写)→ `prompt + "\n\n" + 原值`,保持 string 形态
+ * 未知形态(数字 / 顶层数组 / parts 非数组等)保持原样不注入(宁可缺伪装也不
+ * 损坏请求,与 injectSystemPromptAnthropic 同一取舍)。
+ */
+export function injectSystemPromptGemini(
+	body: Record<string, unknown>,
+	prompt: string,
+): void {
+	if (!prompt) {
+		return;
+	}
+	const existing = body.systemInstruction;
+	if (existing === undefined || existing === null || existing === "") {
+		body.systemInstruction = { parts: [{ text: prompt }] };
+		return;
+	}
+	if (typeof existing === "string") {
+		body.systemInstruction = `${prompt}\n\n${existing}`;
+		return;
+	}
+	if (typeof existing === "object" && !Array.isArray(existing)) {
+		const parts = (existing as Record<string, unknown>).parts;
+		if (Array.isArray(parts)) {
+			body.systemInstruction = {
+				...existing,
+				parts: [{ text: prompt }, ...parts],
+			};
+		}
+	}
+}
+
+/**
  * 向 Responses 风格请求体前置注入伪装系统提示词(mutate 传入 body 的顶层
  * instructions 字段):未设置/空 → prompt;已有 → `prompt + "\n\n" + 原值`。
  */

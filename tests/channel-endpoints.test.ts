@@ -20,19 +20,21 @@ import {
 // ---------------------------------------------------------------------------
 
 describe("parseEndpointOverrides", () => {
-	it("parses a well-formed overrides object with all three keys", () => {
+	it("parses a well-formed overrides object with all four keys", () => {
 		expect(
 			parseEndpointOverrides({
 				endpoint_overrides: JSON.stringify({
 					openai: "https://oai.example/v1",
 					responses: "https://resp.example",
 					anthropic: "https://antho.example/api/anthropic",
+					gemini: "https://g.example/v1beta",
 				}),
 			}),
 		).toEqual({
 			openai: "https://oai.example/v1",
 			responses: "https://resp.example",
 			anthropic: "https://antho.example/api/anthropic",
+			gemini: "https://g.example/v1beta",
 		});
 	});
 
@@ -61,7 +63,7 @@ describe("parseEndpointOverrides", () => {
 		expect(parseEndpointOverrides({ endpoint_overrides: "null" })).toEqual({});
 	});
 
-	it("filters keys outside the {openai, responses, anthropic} whitelist", () => {
+	it("filters keys outside the {openai, responses, anthropic, gemini} whitelist", () => {
 		expect(
 			parseEndpointOverrides({
 				endpoint_overrides: JSON.stringify({
@@ -71,6 +73,21 @@ describe("parseEndpointOverrides", () => {
 				}),
 			}),
 		).toEqual({ openai: "https://a.example/v1" });
+	});
+
+	it("keeps the gemini key alongside the other whitelisted keys", () => {
+		expect(
+			parseEndpointOverrides({
+				endpoint_overrides: JSON.stringify({
+					openai: "https://oai.example/v1",
+					gemini: "https://g.example/v1beta",
+					grpc: "https://g.example/unknown",
+				}),
+			}),
+		).toEqual({
+			openai: "https://oai.example/v1",
+			gemini: "https://g.example/v1beta",
+		});
 	});
 
 	it("drops non-string and blank values (blank override = not overridden)", () => {
@@ -123,6 +140,20 @@ describe("resolveEndpointBaseUrl — no-override fallback (byte-identical guard)
 		expect(
 			resolveEndpointBaseUrl(row("https://x.com/v1//", null), "responses"),
 		).toBe("https://x.com/v1");
+	});
+
+	it("gemini: same rule as openai — version path /v1beta preserved verbatim", () => {
+		expect(
+			resolveEndpointBaseUrl(row("https://x.com/v1beta//", null), "gemini"),
+		).toBe("https://x.com/v1beta");
+		expect(
+			resolveEndpointBaseUrl(row("https://x.com/v1beta", null), "gemini"),
+		).toBe("https://x.com/v1beta");
+		// 与 anthropic 分支的关键差异：尾部 /v1 不被 normalizeBaseUrl 剥除
+		// （gemini 走 openai 分支，只去尾斜杠）
+		expect(resolveEndpointBaseUrl(row("https://x.com/v1/", null), "gemini")).toBe(
+			"https://x.com/v1",
+		);
 	});
 
 	it("custom: base_url returned raw (full URL semantics)", () => {
@@ -194,6 +225,24 @@ describe("resolveEndpointBaseUrl — override wins", () => {
 				"responses",
 			),
 		).toBe("https://resp.example/api");
+	});
+
+	it("gemini: override keeps the version path (openai trim rule)", () => {
+		expect(
+			resolveEndpointBaseUrl(
+				row("https://main.example/v1", {
+					gemini: "https://g.example/v1beta/",
+				}),
+				"gemini",
+			),
+		).toBe("https://g.example/v1beta");
+		// 与 anthropic 分支的关键差异：尾部 /v1 不被 normalizeBaseUrl 剥除
+		expect(
+			resolveEndpointBaseUrl(
+				row("https://main.example/v1beta", { gemini: "https://g.example/v1" }),
+				"gemini",
+			),
+		).toBe("https://g.example/v1");
 	});
 
 	it("custom: base_url wins even when other overrides exist", () => {
@@ -764,7 +813,7 @@ describe("normalizeEndpointOverrides — validation matrix", () => {
 		});
 	});
 
-	it("rejects keys outside the {openai, responses, anthropic} whitelist", () => {
+	it("rejects keys outside the {openai, responses, anthropic, gemini} whitelist", () => {
 		expect(
 			normalizeEndpointOverrides({ grpc: "https://g.example" }, ["openai"]),
 		).toEqual({ ok: false, reason: "unknown_key", key: "grpc" });
@@ -786,6 +835,12 @@ describe("normalizeEndpointOverrides — validation matrix", () => {
 				["openai"],
 			),
 		).toEqual({ ok: false, reason: "undeclared_format", key: "anthropic" });
+		expect(
+			normalizeEndpointOverrides(
+				{ gemini: "https://x.example/v1beta" },
+				["openai"],
+			),
+		).toEqual({ ok: false, reason: "undeclared_format", key: "gemini" });
 	});
 
 	it("rejects values without an http(s) prefix (incl. non-string values)", () => {
@@ -844,6 +899,25 @@ describe("normalizeEndpointOverrides — three states & storage normalization", 
 		});
 	});
 
+	it("keeps version paths for gemini (openai branch — no normalizeBaseUrl)", () => {
+		expect(
+			normalizeEndpointOverrides(
+				{ gemini: "  https://g.example/v1beta//  " },
+				["gemini"],
+			),
+		).toEqual({
+			ok: true,
+			value: '{"gemini":"https://g.example/v1beta"}',
+		});
+		// 尾部 /v1 不剥：gemini 不走 anthropic 的 normalizeBaseUrl 分支
+		expect(
+			normalizeEndpointOverrides(
+				{ gemini: "https://g.example/v1/" },
+				["gemini"],
+			),
+		).toEqual({ ok: true, value: '{"gemini":"https://g.example/v1"}' });
+	});
+
 	it("emits canonical key order regardless of input order", () => {
 		expect(
 			normalizeEndpointOverrides(
@@ -854,6 +928,21 @@ describe("normalizeEndpointOverrides — three states & storage normalization", 
 			ok: true,
 			value:
 				'{"openai":"https://o.example/v1","anthropic":"https://a.example"}',
+		});
+		// gemini 居规范序末位（openai → responses → anthropic → gemini）
+		expect(
+			normalizeEndpointOverrides(
+				{
+					gemini: "https://g.example/v1beta",
+					anthropic: "https://a.example",
+					openai: "https://o.example/v1",
+				},
+				["openai", "anthropic", "gemini"],
+			),
+		).toEqual({
+			ok: true,
+			value:
+				'{"openai":"https://o.example/v1","anthropic":"https://a.example","gemini":"https://g.example/v1beta"}',
 		});
 	});
 

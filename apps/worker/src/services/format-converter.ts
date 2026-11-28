@@ -1,15 +1,38 @@
 /**
  * Bidirectional format conversion between OpenAI, Anthropic, and OpenAI
- * Responses APIs.
+ * Responses APIs, plus the Gemini generateContent outbound section at the end
+ * of the file (task 11-06-gemini-outbound-format): Gemini is a TARGET format
+ * of the chat hub, never an inbound one — `openaiToGeminiRequest`,
+ * `geminiToOpenaiResponse` and `createGeminiToOpenaiStreamTransform` are the
+ * single-hop primitives, the responses / anthropic diagonals compose them
+ * through the chat hub. The thought-signature carrier codec, collection,
+ * replay and dummy fallback they rely on live in `gemini-thought-signature.ts`.
  */
 
 import { extractReasoningEffort } from "../utils/reasoning";
+import {
+	applyThoughtSignatures,
+	collectGeminiThoughtSignatures,
+	decodeThoughtSignatureCarrier,
+	encodeThoughtSignatureCarrier,
+	type GeminiThoughtSignature,
+	geminiToolCallId,
+	injectDummyThoughtSignatures,
+	readThoughtSignatureToken,
+} from "./gemini-thought-signature";
 
 type OpenAIMessage = {
 	role: string;
 	content:
 		| string
 		| Array<{ type: string; text?: string; [k: string]: unknown }>;
+	/**
+	 * Two-hop carrier for Gemini thought signatures (design D13). Only ever set
+	 * by anthropicToGeminiRequest between its two hops and read by
+	 * openaiToGeminiRequest; it never leaves the gateway and is never
+	 * serialized to a client.
+	 */
+	thought_signature?: string;
 	[k: string]: unknown;
 };
 
@@ -1220,10 +1243,71 @@ function convertAnthropicEventToOpenaiChunk(
 }
 
 /**
+ * Cached-read split of a chat usage object for the chat → anthropic legs
+ * (design D11). The hub keeps OpenAI semantics — `prompt_tokens` is the TOTAL
+ * input and its cached part sits in `prompt_tokens_details.cached_tokens` —
+ * while Anthropic reports the two separately: `input_tokens` EXCLUDES the
+ * cached tokens, which live in `cache_read_input_tokens`.
+ *
+ * Applicable only when both counters are finite numbers; `c` is clamped into
+ * [0, prompt_tokens] and a reported 0 is emitted as 0. Returns undefined when
+ * there is nothing to split (absent / non-numeric / malformed) — the callers
+ * then write exactly what they wrote before this helper existed.
+ */
+function splitChatCachedTokens(
+	usage: Record<string, unknown> | undefined,
+): { inputTokens: number; cacheReadTokens: number } | undefined {
+	const promptTokens = usage?.prompt_tokens;
+	const details = usage?.prompt_tokens_details;
+	const cachedTokens = isRecord(details) ? details.cached_tokens : undefined;
+	if (
+		typeof promptTokens !== "number" ||
+		!Number.isFinite(promptTokens) ||
+		typeof cachedTokens !== "number" ||
+		!Number.isFinite(cachedTokens)
+	) {
+		return undefined;
+	}
+	const prompt = Math.max(promptTokens, 0);
+	const cacheReadTokens = Math.min(Math.max(cachedTokens, 0), prompt);
+	return { inputTokens: prompt - cacheReadTokens, cacheReadTokens };
+}
+
+/**
  * Creates a TransformStream that converts OpenAI SSE chunks to Anthropic SSE events.
+ *
+ * Thought-signature carrier (design D13 — additive, gated on a new chunk
+ * field): a chunk carrying a top-level `thought_signature` field — emitted by
+ * createGeminiToOpenaiStreamTransform({ emitThoughtSignatures: true }) — has
+ * its token collected (`{ slot: "fc", id, value }` in arrival order, the last
+ * `{ slot: "fin", value }` wins; a malformed field is ignored). While any is
+ * pending, exactly ONE extra `thinking` content block goes out as the LAST
+ * content block, before the terminal event: content_block_start → a single
+ * signature_delta carrying the encoded carrier → content_block_stop, on the
+ * next free content block index. It is emitted right before `message_delta`
+ * on the finishReason chunk and, for a stream that never sends one, by
+ * emitMessageStop ahead of `message_stop` — so neither `[DONE]` nor `flush()`
+ * can put `message_stop` in front of it. A chunk that does not carry the
+ * field changes no state: a stream without it is byte for byte the pre-D13
+ * output (locked by tests/gemini-thought-signature.test.ts).
+ *
+ * Cached-read split (design D11, opt-in `opts.carryCachedTokens`): the hub's
+ * usage is OpenAI semantics — `prompt_tokens` is the TOTAL input, cached part
+ * included — and the transform used to forward just that total, so an
+ * anthropic client never saw `cache_read_input_tokens` and the diagonal was
+ * billed without the cache discount. With the option on, a usage object that
+ * also carries `prompt_tokens_details.cached_tokens` is written with Anthropic
+ * semantics wherever this transform writes usage (message_start and the
+ * terminal message_delta): `input_tokens` = prompt − cached,
+ * `cache_read_input_tokens` = cached (splitChatCachedTokens: finite numbers
+ * only, clamped into range, a reported 0 emitted as 0; nothing to split → the
+ * object is written exactly as without the option). The option is OFF by
+ * default: only the gemini → anthropic diagonal turns it on, every other
+ * caller of this transform keeps its output byte for byte.
  */
 export function createOpenaiToAnthropicStreamTransform(
 	model: string,
+	opts: { carryCachedTokens?: boolean } = {},
 ): TransformStream<Uint8Array, Uint8Array> {
 	let buffer = "";
 	let sentMessageStart = false;
@@ -1231,17 +1315,63 @@ export function createOpenaiToAnthropicStreamTransform(
 	let contentBlockIndex = 0;
 	let hasTextBlock = false;
 	const activeToolIndices = new Map<number, number>(); // openai tool index → anthropic content block index
+	// D13 carrier tokens read off the chunks' top-level `thought_signature`
+	// field: the `fc` ones in arrival order and the last `fin`. All of them go
+	// into the ONE thinking block emitSignatureBlock sends.
+	const signatureTokens: GeminiThoughtSignature[] = [];
+	let finalSignature: GeminiThoughtSignature | undefined;
+	let sentSignatureBlock = false;
 	const encoder = new TextEncoder();
 	const decoder = new TextDecoder();
 
+	// D13 载体块（恰一）：有待发 token 且已发过 message_start 时，以递增的 content
+	// block index 发出 thinking 块（start → signature_delta → stop），且必先于终止
+	// 事件（finishReason 的 message_delta / emitMessageStop 的 message_stop）。
+	// 无 `thought_signature` 字段的流没有任何 token，永不进入发送分支。
+	const emitSignatureBlock = (
+		controller: TransformStreamDefaultController<Uint8Array>,
+	) => {
+		if (
+			!sentMessageStart ||
+			sentSignatureBlock ||
+			(signatureTokens.length === 0 && finalSignature === undefined)
+		) {
+			return;
+		}
+		sentSignatureBlock = true;
+		const index = contentBlockIndex;
+		contentBlockIndex++;
+		const signature = encodeThoughtSignatureCarrier([
+			...signatureTokens,
+			...(finalSignature !== undefined ? [finalSignature] : []),
+		]);
+		controller.enqueue(
+			encoder.encode(
+				`event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index, content_block: { type: "thinking", thinking: "" } })}\n\n`,
+			),
+		);
+		controller.enqueue(
+			encoder.encode(
+				`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index, delta: { type: "signature_delta", signature } })}\n\n`,
+			),
+		);
+		controller.enqueue(
+			encoder.encode(
+				`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index })}\n\n`,
+			),
+		);
+	};
+
 	// message_stop 恰一不变量：[DONE] 与 flush() 共享同一守卫——至多入队一次
 	// message_stop，且必须有 message_start 前缀（空流不产孤儿 stop）。
+	// 仍待发的 D13 载体块先行，message_stop 永不越过它。
 	const emitMessageStop = (
 		controller: TransformStreamDefaultController<Uint8Array>,
 	) => {
 		if (!sentMessageStart || sentMessageStop) {
 			return;
 		}
+		emitSignatureBlock(controller);
 		sentMessageStop = true;
 		controller.enqueue(
 			encoder.encode(`event: message_stop\ndata: {"type":"message_stop"}\n\n`),
@@ -1274,6 +1404,20 @@ export function createOpenaiToAnthropicStreamTransform(
 
 				try {
 					const data = JSON.parse(payload);
+					// D13 carrier — additive and gated on the field: without it no
+					// state changes and nothing below behaves differently. Read before
+					// the chunk is handled, so a token on the finishReason chunk
+					// itself is still pending when the block is emitted.
+					const signatureToken = readThoughtSignatureToken(
+						isRecord(data) ? data.thought_signature : undefined,
+					);
+					if (signatureToken !== null) {
+						if (signatureToken.slot === "fin") {
+							finalSignature = signatureToken;
+						} else {
+							signatureTokens.push(signatureToken);
+						}
+					}
 					const choices = data.choices as
 						| Array<Record<string, unknown>>
 						| undefined;
@@ -1289,6 +1433,11 @@ export function createOpenaiToAnthropicStreamTransform(
 
 					// Emit message_start if not yet sent
 					if (!sentMessageStart) {
+						// D11: opt-in only — without the option the usage object
+						// below is byte for byte the pre-option one.
+						const startSplit = opts.carryCachedTokens
+							? splitChatCachedTokens(usage)
+							: undefined;
 						const messageStart = {
 							type: "message_start",
 							message: {
@@ -1298,10 +1447,16 @@ export function createOpenaiToAnthropicStreamTransform(
 								model: (data.model as string) ?? model,
 								content: [],
 								stop_reason: null,
-								usage: {
-									input_tokens: (usage?.prompt_tokens as number) ?? 0,
-									output_tokens: 0,
-								},
+								usage: startSplit
+									? {
+											input_tokens: startSplit.inputTokens,
+											cache_read_input_tokens: startSplit.cacheReadTokens,
+											output_tokens: 0,
+										}
+									: {
+											input_tokens: (usage?.prompt_tokens as number) ?? 0,
+											output_tokens: 0,
+										},
 							},
 						};
 						controller.enqueue(
@@ -1430,19 +1585,36 @@ export function createOpenaiToAnthropicStreamTransform(
 							);
 						}
 
+						// Every open block is closed now: the D13 carrier block is
+						// the last content block, ahead of message_delta.
+						emitSignatureBlock(controller);
+
 						const messageDeltaUsage: Record<string, unknown> = {
 							output_tokens: (usage?.completion_tokens as number) ?? 0,
 						};
-						// Forward the prompt side when the terminal chunk carries it
-						// (spec §3.1: the usage lives on the single terminal chunk —
-						// message_start only saw the usage-free first chunk, so its
-						// input_tokens baseline is 0; parseUsageFromSse's non-null
-						// override then recovers the true prompt). Without this the
-						// chat→anthropic pivot (anthropic-proxy responses target)
-						// would bill prompt_tokens = 0.
-						const promptTokens = usage?.prompt_tokens;
-						if (typeof promptTokens === "number") {
-							messageDeltaUsage.input_tokens = promptTokens;
+						// D11: the opt-in split (gemini → anthropic diagonal) writes the
+						// prompt side in Anthropic semantics. Everything else — option
+						// off, or a usage without a splittable cached count — takes the
+						// pre-option branch below, byte for byte.
+						const deltaSplit = opts.carryCachedTokens
+							? splitChatCachedTokens(usage)
+							: undefined;
+						if (deltaSplit) {
+							messageDeltaUsage.input_tokens = deltaSplit.inputTokens;
+							messageDeltaUsage.cache_read_input_tokens =
+								deltaSplit.cacheReadTokens;
+						} else {
+							// Forward the prompt side when the terminal chunk carries it
+							// (spec §3.1: the usage lives on the single terminal chunk —
+							// message_start only saw the usage-free first chunk, so its
+							// input_tokens baseline is 0; parseUsageFromSse's non-null
+							// override then recovers the true prompt). Without this the
+							// chat→anthropic pivot (anthropic-proxy responses target)
+							// would bill prompt_tokens = 0.
+							const promptTokens = usage?.prompt_tokens;
+							if (typeof promptTokens === "number") {
+								messageDeltaUsage.input_tokens = promptTokens;
+							}
 						}
 						const messageDelta = {
 							type: "message_delta",
@@ -2983,6 +3155,173 @@ export function responsesToAnthropicResponse(
 	return openaiToAnthropicResponse(responsesToChatResponse(responsesBody));
 }
 
+// Gemini diagonal (task 11-06-gemini-outbound-format, design D2): the same
+// composition rule — responses inbound reaches the gemini spoke through the
+// chat hub. The gemini primitives live at the end of this file (function
+// declarations, so the order does not matter). Streaming is not a helper
+// either: pipeThrough createGeminiToOpenaiStreamTransform →
+// createOpenaiToResponsesStreamTransform at the wiring point.
+
+/**
+ * Converts an OpenAI Responses API request body into a Gemini generateContent
+ * request body (responses inbound + gemini target, the two-hop request leg):
+ * `responsesToOpenaiRequest` → `openaiToGeminiRequest`, so `reasoning.effort`
+ * rides through as `reasoning_effort` and lands as a thinkingLevel.
+ */
+export function responsesToGeminiRequest(
+	body: ResponsesRequest,
+): Record<string, unknown> {
+	return openaiToGeminiRequest(responsesToOpenaiRequest(body));
+}
+
+/**
+ * Converts a Gemini GenerateContentResponse body into an OpenAI Responses API
+ * response body (responses inbound + gemini target, non-streaming):
+ * `geminiToOpenaiResponse` → `openaiToResponsesResponse`. cached survives via
+ * prompt_tokens_details → input_tokens_details and thoughts via
+ * completion_tokens_details → output_tokens_details. The chat-only
+ * `finish_message` note has no Responses carrier and is dropped here — a
+ * non-STOP / MAX_TOKENS finishReason reads as a plain completed response
+ * (declared loss, design D6).
+ */
+export function geminiToResponsesResponse(
+	geminiBody: Record<string, unknown>,
+): ResponsesResponseBody {
+	return openaiToResponsesResponse(geminiToOpenaiResponse(geminiBody));
+}
+
+/**
+ * The `;`-joined string signatures of an anthropic assistant message's
+ * `thinking` blocks, in block order. Only string signatures count — a
+ * `redacted_thinking` block (it carries `data`, not a signature), a block with
+ * a non-string or empty signature, and a message with string content
+ * contribute nothing. Never throws.
+ */
+function joinThinkingSignatures(content: AnthropicMessage["content"]): string {
+	if (typeof content === "string" || !Array.isArray(content)) {
+		return "";
+	}
+	const signatures: string[] = [];
+	for (const block of content) {
+		if (
+			isRecord(block) &&
+			block.type === "thinking" &&
+			typeof block.signature === "string" &&
+			block.signature !== ""
+		) {
+			signatures.push(block.signature);
+		}
+	}
+	return signatures.join(";");
+}
+
+/**
+ * Converts an Anthropic Messages API request body into a Gemini generateContent
+ * request body (anthropic inbound + gemini target, the two-hop request leg):
+ * `anthropicToOpenaiRequest` → `openaiToGeminiRequest`, with the thought
+ * signatures threaded through in between (design D13).
+ *
+ * The hub skips `thinking` blocks, so their `signature` fields — the only
+ * carrier a client echoes back verbatim — must be re-attached. Every anthropic
+ * assistant message yields exactly one chat assistant message (no merge, no
+ * drop), so the two zip by position: the signatures of ALL `thinking` blocks
+ * anywhere in an assistant content become that chat message's internal
+ * `thought_signature`, which openaiToGeminiRequest decodes and replays onto the
+ * matching functionCall / last part. Should the counts ever differ nothing is
+ * attached (a guessed alignment could put a signature on the wrong part) and
+ * one warning is logged. The field exists between the two hops only.
+ *
+ * Not read here, as everywhere in the hub: `body.thinking` — no thinkingLevel
+ * is sent and the upstream thinks dynamically (design D5, declared gap).
+ */
+export function anthropicToGeminiRequest(
+	body: AnthropicRequest,
+): Record<string, unknown> {
+	const chat = anthropicToOpenaiRequest(body);
+	const anthropicAssistants = (body.messages ?? []).filter(
+		(message) => message.role === "assistant",
+	);
+	const chatAssistants = (chat.messages ?? []).filter(
+		(message) => message.role === "assistant",
+	);
+	if (anthropicAssistants.length !== chatAssistants.length) {
+		console.warn("[format-converter] skipped thought signature carriers", {
+			reason: "assistant_message_count_mismatch",
+			anthropic: anthropicAssistants.length,
+			chat: chatAssistants.length,
+		});
+	} else {
+		for (const [index, message] of anthropicAssistants.entries()) {
+			const carrier = joinThinkingSignatures(message.content);
+			if (carrier !== "") {
+				chatAssistants[index].thought_signature = carrier;
+			}
+		}
+	}
+	return openaiToGeminiRequest(chat);
+}
+
+/**
+ * Converts a Gemini GenerateContentResponse body into an Anthropic Messages
+ * API response body (anthropic inbound + gemini target, non-streaming): the
+ * two hops `geminiToOpenaiResponse` → `openaiToAnthropicResponse`, then the
+ * thought-signature carrier the hops cannot carry (design D13).
+ *
+ * The hub emits no thinking block and `thoughtSignature` never enters the
+ * chat shape, so a client would have nothing to echo back. When the response
+ * carries signatures, exactly ONE `thinking` block is prepended to the content:
+ *   - `signature` — the carrier of every signature collected from the response
+ *     (collectGeminiThoughtSignatures: one `fc` per signed call keyed by its
+ *     chat tool call id, plus the last non-call signature as `fin`);
+ *   - `thinking` — the response's reasoning_content, "" when it has none.
+ * The block is the FIRST content block here and the LAST one in the stream
+ * transform; the replay side scans an assistant content for thinking blocks
+ * wherever they sit. No signatures → the hub's output, untouched: no block,
+ * byte for byte the pre-D13 behavior.
+ *
+ * Usage (design D11): the hub's `openaiToAnthropicResponse` carries only the
+ * OpenAI total (`input_tokens` = prompt_tokens), which would drop the cached
+ * read — the diagonal would be billed without the cache discount. When the
+ * chat usage carries a splittable `prompt_tokens_details.cached_tokens`
+ * (splitChatCachedTokens: finite, clamped into range, a reported 0 emitted as
+ * 0), `usage` is rewritten with Anthropic semantics: `input_tokens` = prompt −
+ * cached, `cache_read_input_tokens` = cached, `output_tokens` unchanged. Gemini
+ * has cache reads only, so the number is exact. Without a cached counter the
+ * usage is the hub's, untouched.
+ */
+export function geminiToAnthropicResponse(
+	geminiBody: Record<string, unknown>,
+): Record<string, unknown> {
+	const chat = geminiToOpenaiResponse(geminiBody);
+	const result = openaiToAnthropicResponse(chat);
+	const chatUsage = chat.usage as Record<string, unknown> | undefined;
+	const split = splitChatCachedTokens(chatUsage);
+	if (split) {
+		result.usage = {
+			input_tokens: split.inputTokens,
+			cache_read_input_tokens: split.cacheReadTokens,
+			output_tokens: (chatUsage?.completion_tokens as number) ?? 0,
+		};
+	}
+	const tokens = collectGeminiThoughtSignatures(geminiBody);
+	if (tokens.length === 0) {
+		return result;
+	}
+	const choices = chat.choices as Array<Record<string, unknown>> | undefined;
+	const message = choices?.[0]?.message as Record<string, unknown> | undefined;
+	const reasoning =
+		typeof message?.reasoning_content === "string"
+			? message.reasoning_content
+			: "";
+	// openaiToAnthropicResponse always builds a non-empty content array.
+	(result.content as AnthropicContentBlock[]).unshift({
+		type: "thinking",
+		thinking: reasoning,
+		signature: encodeThoughtSignatureCarrier(tokens),
+	});
+	return result;
+}
+
 // Developer 角色透传归一化（settings 开关 normalize_developer_role）：
 // 与 openaiToAnthropicRequest / convertResponsesInputItem 的既有 developer
 // 处理语义刻意不同——那两处是「hoist + 拼接 + 消息消失」（为单 system 字段
@@ -3047,4 +3386,1598 @@ export function normalizeResponsesDeveloperRole(
 		}
 	}
 	return changed;
+}
+
+// --- Gemini (native generateContent) outbound converters ---
+//
+// Target format `gemini` (task 11-06-gemini-outbound-format, design D5): the
+// chat-hub request → Gemini generateContent body. Gemini is only ever a
+// target — inbound stays chat / responses / anthropic, the latter two reach
+// this section already flattened onto the chat hub — so everything below is a
+// pure target converter over a chat-completions shaped body.
+//
+// Output contract:
+//   { systemInstruction?, contents, tools?, toolConfig?, generationConfig? }
+// lowerCamelCase keys only. The model is NOT part of the body (it goes into
+// the URL path) and streaming is selected by the URL method, so neither `model`
+// nor `stream` is emitted. Every field is whitelisted: one without a chat-side
+// mapping is dropped rather than guessed, and an unusable part is dropped with
+// a `[format-converter]` warning instead of failing the whole request (spec
+// §3.4). The input body is never mutated — it is shared across retry rounds
+// and channels.
+
+type GeminiPart = Record<string, unknown>;
+
+/** Gemini Content; `role` is only ever "user" or "model" (API reference Content.role). */
+type GeminiContent = { role: "user" | "model"; parts: GeminiPart[] };
+
+/**
+ * One assistant `tool_calls` entry, kept to pair a turn's tool results with
+ * their function and to fix the functionResponse order.
+ */
+type GeminiToolCallRef = {
+	id: string;
+	name: string;
+	/** Ordinal inside its assistant message — the functionResponse order. */
+	order: number;
+	/**
+	 * Id replay (design D5, tightened 2026-11-26): true only when the id is not
+	 * gateway-generated AND the assistant message decoded at least one valid
+	 * thought-signature token (design D13). It is then written to BOTH the
+	 * replayed functionCall.id and the matching functionResponse.id. Without a
+	 * carrier the gateway cannot tell a Gemini id from an id another upstream
+	 * produced before a channel switch (OpenAI `call_9KvJ…`, Anthropic
+	 * `toolu_…`), so neither side gets one.
+	 */
+	writeId: boolean;
+};
+
+// reasoning_effort → generationConfig.thinkingConfig.thinkingLevel: a verbatim
+// discrete mapping, NO clamping (design D5, 2026-11-25). The key set equals
+// EFFORT_BUDGET_RATIOS; `max` shares `xhigh`. Values are the API-reference
+// UPPER-CASE enum strings (research Q1.1) — the guide's REST examples spell
+// them lower-case and whether both are accepted is undocumented, so the anchor
+// tests pin the upper-case form. A level the model does not support is a
+// transparent upstream 400 (request-level: no cooldown / retry / failover).
+// thinkingBudget is never emitted (deprecated; 400 alongside thinkingLevel).
+const GEMINI_THINKING_LEVELS: ReadonlyMap<string, string> = new Map([
+	["minimal", "MINIMAL"],
+	["low", "LOW"],
+	["medium", "MEDIUM"],
+	["high", "HIGH"],
+	["xhigh", "XHIGH"],
+	["max", "XHIGH"],
+]);
+
+// Tool-call ids the gateway's response converters generate when the upstream
+// returned none. They are not upstream ids, so they are replayed on neither
+// side. Every other id is only a CANDIDATE upstream functionCall.id: it is
+// written when — and only when — the assistant message carries a decoded
+// thought-signature carrier (design D5 / D13).
+const GEMINI_GATEWAY_TOOL_CALL_ID = /^call_\d+$/;
+
+// Fields of the Gemini request shape itself. Supplied inside a chat body they
+// have no chat-side carrier and are neither merged nor passed through (design
+// D5): dropped once in aggregate with a warning.
+const GEMINI_SHAPED_REQUEST_KEYS = [
+	"contents",
+	"systemInstruction",
+	"system_instruction",
+	"generationConfig",
+	"generation_config",
+	"safetySettings",
+	"safety_settings",
+	"toolConfig",
+	"tool_config",
+	"cachedContent",
+	"cached_content",
+];
+
+// Gemini Schema is JSON Schema with `type` as an UPPER-CASE enum (STRING,
+// NUMBER, …) instead of the lower-case JSON-Schema keyword value.
+const GEMINI_SCHEMA_TYPES: ReadonlyMap<string, string> = new Map([
+	["string", "STRING"],
+	["number", "NUMBER"],
+	["integer", "INTEGER"],
+	["boolean", "BOOLEAN"],
+	["array", "ARRAY"],
+	["object", "OBJECT"],
+	["null", "NULL"],
+]);
+
+// Keywords whose value carries sub-schemas. Only these are walked; every
+// other keyword (enum, const, default, examples, required, …) is copied
+// verbatim and never descended into.
+//   single — one sub-schema (items / additionalProperties may also be a bare
+//            boolean, draft-07 items an array of sub-schemas)
+//   array  — a list of sub-schemas
+//   map    — name → sub-schema
+const GEMINI_SCHEMA_SINGLE_KEYS = new Set([
+	"items",
+	"additionalProperties",
+	"additionalItems",
+	"unevaluatedProperties",
+	"unevaluatedItems",
+	"contains",
+	"propertyNames",
+	"not",
+	"if",
+	"then",
+	"else",
+]);
+const GEMINI_SCHEMA_ARRAY_KEYS = new Set([
+	"allOf",
+	"anyOf",
+	"oneOf",
+	"prefixItems",
+]);
+const GEMINI_SCHEMA_MAP_KEYS = new Set([
+	"properties",
+	"patternProperties",
+	"dependentSchemas",
+	"definitions",
+	"$defs",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// A string `type` only. Array-typed `type` never reaches this helper: a
+// non-empty one is a union and is rewritten by rewriteGeminiSchemaUnion
+// before the plain walk, an empty one falls through verbatim.
+function normalizeGeminiSchemaType(value: unknown): unknown {
+	if (typeof value === "string") {
+		return GEMINI_SCHEMA_TYPES.get(value.toLowerCase()) ?? value;
+	}
+	return value;
+}
+
+// Recursion guard (untrusted input): the walk is recursive while JSON.parse is
+// not, so a client-supplied schema can nest arbitrarily deep. Without a bound
+// the walk overflows the stack (RangeError at a few thousand levels) and
+// buildChannelRequest — called outside the proxy route's try — lets it escape
+// as a 500. Past this depth the sub-schema is copied through untouched (its
+// `type` casing is left as sent) with one warning: fail-open, the upstream
+// decides. No real tool schema comes near this depth.
+const GEMINI_SCHEMA_MAX_DEPTH = 64;
+
+function normalizeGeminiSchemaValue(value: unknown, depth: number): unknown {
+	if (Array.isArray(value)) {
+		return value.map((item) => normalizeGeminiSchemaAt(item, depth + 1));
+	}
+	return isRecord(value) ? normalizeGeminiSchemaAt(value, depth + 1) : value;
+}
+
+/**
+ * Walks one schema keyword's value by the rules of normalizeGeminiSchema
+ * (sub-schema-bearing keywords are descended into, everything else is copied
+ * verbatim). `type` and `nullable` are not handled here — the caller places
+ * the former and the latter is never emitted.
+ */
+function normalizeGeminiSchemaKeyword(
+	key: string,
+	value: unknown,
+	depth: number,
+): unknown {
+	if (GEMINI_SCHEMA_SINGLE_KEYS.has(key)) {
+		return normalizeGeminiSchemaValue(value, depth);
+	}
+	if (GEMINI_SCHEMA_ARRAY_KEYS.has(key) && Array.isArray(value)) {
+		return value.map((item) => normalizeGeminiSchemaAt(item, depth + 1));
+	}
+	if (GEMINI_SCHEMA_MAP_KEYS.has(key) && isRecord(value)) {
+		const entries = Object.entries(value).map(
+			([name, subSchema]): [string, unknown] => [
+				name,
+				normalizeGeminiSchemaAt(subSchema, depth + 1),
+			],
+		);
+		return Object.fromEntries(entries);
+	}
+	return value;
+}
+
+/**
+ * Rewrites a nullable schema onto Gemini's single-value `type` enum (design
+ * D5, "可空类型改写"): an array-typed `type` (["string","null"]) is rejected
+ * upstream, and Gemini has no `nullable` keyword. The result is
+ * `anyOf: [{ type: <member>, …other keywords }, …one branch per further
+ * non-null member, { type: "NULL" } when null is admitted]`. The other
+ * keywords are walked by the keyword rules and attached to the first branch
+ * only; a single branch is emitted inline (a one-member union is just that
+ * type). With `nullable: true` and no `type` of its own, the schema itself is
+ * the non-null branch.
+ * Returns null when there is nothing to rewrite — a degenerate empty `type`
+ * array without `nullable` — so the caller falls back to the plain walk.
+ */
+function rewriteGeminiSchemaUnion(
+	schema: Record<string, unknown>,
+	typeValue: unknown,
+	nullable: boolean,
+	depth: number,
+): Record<string, unknown> | null {
+	const typeIsUnion = typeof typeValue === "string" || Array.isArray(typeValue);
+	const siblings: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(schema)) {
+		if (key === "nullable" || (key === "type" && typeIsUnion)) {
+			continue;
+		}
+		siblings[key] =
+			key === "type" ? value : normalizeGeminiSchemaKeyword(key, value, depth);
+	}
+	if (!typeIsUnion) {
+		return { anyOf: [siblings, { type: "NULL" }] };
+	}
+
+	let admitsNull = nullable;
+	const types: unknown[] = [];
+	for (const member of Array.isArray(typeValue) ? typeValue : [typeValue]) {
+		if (typeof member === "string" && member.toLowerCase() === "null") {
+			admitsNull = true;
+		} else {
+			types.push(normalizeGeminiSchemaType(member));
+		}
+	}
+	if (admitsNull) {
+		types.push("NULL");
+	}
+	if (types.length === 0) {
+		return null;
+	}
+	const branches = types.map((type, index) =>
+		index === 0 ? { type, ...siblings } : { type },
+	);
+	return branches.length === 1 ? branches[0] : { anyOf: branches };
+}
+
+/**
+ * Rewrites a JSON Schema into Gemini's Schema casing: every schema `type`
+ * becomes the UPPER-CASE enum (string → STRING, integer → INTEGER, null →
+ * NULL, …), recursively through the keywords that carry sub-schemas (items,
+ * properties, anyOf / oneOf / allOf, $defs, additionalProperties, …). Any
+ * other keyword — enum, const, default, examples, required, description — is
+ * copied verbatim and never descended into, so a `type` key inside a default
+ * value or an enum member stays data. A nullable type (array-typed `type` or
+ * `nullable: true`) is rewritten into anyOf first — see
+ * rewriteGeminiSchemaUnion; `nullable` itself is never emitted. The structure
+ * is otherwise untouched.
+ * Never mutates the input; a non-object input yields {}. Shared by
+ * tools[].function.parameters and response_format json_schema.
+ */
+export function normalizeGeminiSchema(
+	schema: unknown,
+): Record<string, unknown> {
+	return normalizeGeminiSchemaAt(schema, 0);
+}
+
+function normalizeGeminiSchemaAt(
+	schema: unknown,
+	depth: number,
+): Record<string, unknown> {
+	if (!isRecord(schema)) {
+		return {};
+	}
+	if (depth >= GEMINI_SCHEMA_MAX_DEPTH) {
+		console.warn("[format-converter] schema nesting too deep, copied as is", {
+			maxDepth: GEMINI_SCHEMA_MAX_DEPTH,
+		});
+		return { ...schema };
+	}
+	if (Array.isArray(schema.type) || schema.nullable === true) {
+		const rewritten = rewriteGeminiSchemaUnion(
+			schema,
+			schema.type,
+			schema.nullable === true,
+			depth,
+		);
+		if (rewritten) {
+			return rewritten;
+		}
+	}
+	const result: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(schema)) {
+		if (key === "nullable") {
+			// No such Gemini keyword. `true` was already rewritten into anyOf
+			// above; any other value carries no information (false is the
+			// default) — the key is dropped either way.
+			continue;
+		}
+		result[key] =
+			key === "type"
+				? normalizeGeminiSchemaType(value)
+				: normalizeGeminiSchemaKeyword(key, value, depth);
+	}
+	return result;
+}
+
+/**
+ * Maps an extracted reasoning effort onto a Gemini thinkingLevel, or null
+ * when no thinkingConfig may be sent at all: "none", numeric budgets and
+ * unknown strings have no Gemini level. Verbatim — never clamped.
+ */
+function resolveGeminiThinkingLevel(
+	effort: string | number | null,
+): string | null {
+	if (typeof effort !== "string") {
+		return null;
+	}
+	return GEMINI_THINKING_LEVELS.get(effort) ?? null;
+}
+
+/**
+ * Joins a message's string or text-part content (Anthropic leg convention:
+ * system parts with "\n", tool results with "").
+ */
+function joinGeminiText(content: unknown, separator: string): string {
+	if (typeof content === "string") {
+		return content;
+	}
+	if (!Array.isArray(content)) {
+		return "";
+	}
+	return content
+		.map((item) =>
+			isRecord(item) && typeof item.text === "string" ? item.text : "",
+		)
+		.join(separator);
+}
+
+function convertContentPartToGemini(part: unknown): GeminiPart | null {
+	if (!isRecord(part)) {
+		return null;
+	}
+	switch (part.type) {
+		case "text":
+			// Non-string text degrades to an empty string instead of dropping the
+			// part (same convention as the Anthropic leg)
+			return { text: typeof part.text === "string" ? part.text : "" };
+		case "image_url":
+			return convertImageUrlPartToGemini(part);
+		case "input_audio":
+			return convertInputAudioPartToGemini(part);
+		case "file":
+			return convertFilePartToGemini(part);
+		default:
+			console.warn("[format-converter] dropped unknown content part", {
+				partType: String(part.type),
+			});
+			return null;
+	}
+}
+
+function convertImageUrlPartToGemini(
+	part: Record<string, unknown>,
+): GeminiPart | null {
+	const imageUrl = part.image_url;
+	let url: unknown;
+	if (typeof imageUrl === "string") {
+		url = imageUrl;
+	} else if (isRecord(imageUrl)) {
+		url = imageUrl.url;
+	} else {
+		url = undefined;
+	}
+	if (typeof url !== "string" || url === "") {
+		console.warn("[format-converter] dropped unusable image_url part", {
+			reason: "missing_url",
+		});
+		return null;
+	}
+	if (/^https?:\/\//i.test(url)) {
+		// No mimeType: it cannot be derived from a URL without guessing (design
+		// D5). Whether an upstream accepts an http(s) fileUri is upstream
+		// behaviour (design risk #3) — the gateway only fixes the shape.
+		return { fileData: { fileUri: url } };
+	}
+	const dataUrl = parseBase64DataUrl(url);
+	if (
+		dataUrl &&
+		dataUrl.data !== "" &&
+		dataUrl.mediaType.toLowerCase().startsWith("image/")
+	) {
+		return {
+			inlineData: {
+				mimeType: dataUrl.mediaType.toLowerCase(),
+				data: dataUrl.data,
+			},
+		};
+	}
+	console.warn("[format-converter] dropped unusable image_url part", {
+		reason: "unsupported_url_scheme_or_media_type",
+	});
+	return null;
+}
+
+function convertInputAudioPartToGemini(
+	part: Record<string, unknown>,
+): GeminiPart | null {
+	const audio = part.input_audio;
+	if (!isRecord(audio) || typeof audio.data !== "string" || audio.data === "") {
+		console.warn("[format-converter] dropped unusable input_audio part", {
+			reason: "missing_data",
+		});
+		return null;
+	}
+	// `data` is raw base64 with the codec in `format` ("wav" / "mp3"); a data
+	// URL carries its own media type and wins.
+	const dataUrl = /^data:/i.test(audio.data)
+		? parseBase64DataUrl(audio.data)
+		: null;
+	let mimeType = dataUrl ? dataUrl.mediaType.toLowerCase() : "";
+	const data = dataUrl ? dataUrl.data : audio.data;
+	if (mimeType === "" && typeof audio.format === "string") {
+		const format = audio.format.trim().toLowerCase();
+		if (format !== "") {
+			mimeType = format.includes("/") ? format : `audio/${format}`;
+		}
+	}
+	if (data === "" || !mimeType.startsWith("audio/")) {
+		console.warn("[format-converter] dropped unusable input_audio part", {
+			reason: "unsupported_audio_format",
+		});
+		return null;
+	}
+	return { inlineData: { mimeType, data } };
+}
+
+function convertFilePartToGemini(
+	part: Record<string, unknown>,
+): GeminiPart | null {
+	const file = part.file;
+	if (isRecord(file)) {
+		const fileData = typeof file.file_data === "string" ? file.file_data : "";
+		const filename = typeof file.filename === "string" ? file.filename : "";
+		if (fileData !== "") {
+			const dataUrl = parseBase64DataUrl(fileData);
+			if (
+				dataUrl &&
+				dataUrl.data !== "" &&
+				dataUrl.mediaType.toLowerCase() === "application/pdf"
+			) {
+				return {
+					inlineData: { mimeType: "application/pdf", data: dataUrl.data },
+				};
+			}
+			if (
+				!fileData.startsWith("data:") &&
+				filename.toLowerCase().endsWith(".pdf")
+			) {
+				return { inlineData: { mimeType: "application/pdf", data: fileData } };
+			}
+		}
+	}
+	// Only base64 PDF documents are supported (design D5)
+	console.warn("[format-converter] dropped unusable file part", {
+		reason: "only_base64_pdf_is_supported",
+	});
+	return null;
+}
+
+/**
+ * Converts a chat user message content (string or part array) into Gemini
+ * parts. Unusable parts are dropped with a warning instead of failing the
+ * whole request; fully-dropped or empty content falls back to one empty text
+ * part, mirroring the Anthropic leg's empty-block fallback.
+ */
+function convertUserContentToGemini(content: unknown): GeminiPart[] {
+	if (typeof content === "string") {
+		return [{ text: content }];
+	}
+	const parts: GeminiPart[] = [];
+	for (const part of Array.isArray(content) ? content : []) {
+		const converted = convertContentPartToGemini(part);
+		if (converted) {
+			parts.push(converted);
+		}
+	}
+	if (parts.length === 0) {
+		parts.push({ text: "" });
+	}
+	return parts;
+}
+
+/**
+ * Parses a tool call's `arguments` into the Gemini functionCall `args`
+ * object. An unparsable or non-object value degrades to {} — the same
+ * fail-open as the Anthropic leg's tool_use input.
+ */
+function parseGeminiFunctionArgs(raw: unknown): Record<string, unknown> {
+	let parsed: unknown = raw;
+	if (typeof raw === "string") {
+		if (raw.trim() === "") {
+			return {};
+		}
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			return {};
+		}
+	}
+	return isRecord(parsed) ? parsed : {};
+}
+
+/**
+ * Converts one assistant message into at most one model content plus the refs
+ * of its tool calls. This per-message content is the unit thought signatures
+ * attach to (design D13): `signatures` are the tokens decoded from the
+ * message's internal `thought_signature` carrier. They are replayed onto the
+ * parts here, and decoding at least one of them is what unlocks the id replay
+ * (design D5). A message with neither content nor tool calls produces no
+ * content.
+ */
+function convertAssistantMessageToGemini(
+	msg: OpenAIMessage,
+	signatures: readonly GeminiThoughtSignature[],
+): {
+	content: GeminiContent | null;
+	calls: GeminiToolCallRef[];
+} {
+	const parts: GeminiPart[] = [];
+	if (typeof msg.content === "string") {
+		if (msg.content !== "") {
+			parts.push({ text: msg.content });
+		}
+	} else if (Array.isArray(msg.content)) {
+		for (const item of msg.content) {
+			const converted = convertContentPartToGemini(item);
+			if (converted) {
+				parts.push(converted);
+			}
+		}
+	}
+	const calls: GeminiToolCallRef[] = [];
+	// Tool call id → its functionCall part: an `fc` signature lands by id, the
+	// chat tool call id — whether or not it is written to functionCall.id.
+	const functionCallParts = new Map<string, GeminiPart>();
+	const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+	for (const [order, toolCall] of toolCalls.entries()) {
+		if (!isRecord(toolCall)) {
+			continue;
+		}
+		const fn = isRecord(toolCall.function) ? toolCall.function : {};
+		const name = typeof fn.name === "string" ? fn.name : "";
+		if (name === "") {
+			console.warn("[format-converter] dropped unusable tool_call", {
+				reason: "missing_function_name",
+			});
+			continue;
+		}
+		const id = typeof toolCall.id === "string" ? toolCall.id : "";
+		const writeId =
+			id !== "" &&
+			!GEMINI_GATEWAY_TOOL_CALL_ID.test(id) &&
+			signatures.length > 0;
+		const functionCall: Record<string, unknown> = {
+			name,
+			args: parseGeminiFunctionArgs(fn.arguments),
+		};
+		if (writeId) {
+			functionCall.id = id;
+		}
+		const part: GeminiPart = { functionCall };
+		parts.push(part);
+		// Calls without an id cannot be matched to a tool result (the chat
+		// protocol pairs them by tool_call_id) — they are not registered.
+		if (id !== "") {
+			// First wins, like the tool-message lookup below (activeCalls.find).
+			if (!functionCallParts.has(id)) {
+				functionCallParts.set(id, part);
+			}
+			calls.push({ id, name, order, writeId });
+		}
+	}
+	applyThoughtSignatures(parts, functionCallParts, signatures);
+	return {
+		content: parts.length > 0 ? { role: "model", parts } : null,
+		calls,
+	};
+}
+
+/**
+ * chat tools → one Gemini Tool of functionDeclarations. `parameters` is only
+ * emitted when the client supplied an object: absent parameters stay absent
+ * (the upstream then applies its own default schema — injecting an empty
+ * OBJECT would be a rewrite). Non-function tools and nameless declarations
+ * cannot be expressed and are dropped with a warning.
+ */
+function convertGeminiToolDeclarations(
+	tools: unknown,
+): Array<Record<string, unknown>> {
+	if (!Array.isArray(tools)) {
+		return [];
+	}
+	const declarations: Array<Record<string, unknown>> = [];
+	for (const tool of tools) {
+		const fn = isRecord(tool) ? tool.function : undefined;
+		const toolType = isRecord(tool) ? tool.type : undefined;
+		if (!isRecord(fn) || (toolType !== undefined && toolType !== "function")) {
+			console.warn("[format-converter] dropped unsupported tool", {
+				toolType: String(toolType ?? "unknown"),
+			});
+			continue;
+		}
+		const name = typeof fn.name === "string" ? fn.name : "";
+		if (name === "") {
+			console.warn("[format-converter] dropped unusable tool", {
+				reason: "missing_function_name",
+			});
+			continue;
+		}
+		const declaration: Record<string, unknown> = { name };
+		if (typeof fn.description === "string") {
+			declaration.description = fn.description;
+		}
+		if (isRecord(fn.parameters)) {
+			declaration.parameters = normalizeGeminiSchema(fn.parameters);
+		}
+		declarations.push(declaration);
+	}
+	return declarations;
+}
+
+/**
+ * tool_choice → toolConfig.functionCallingConfig (design D5): auto → AUTO,
+ * required → ANY, none → NONE (tools stay declared), a named function → ANY
+ * restricted to allowedFunctionNames. Returns null when nothing maps.
+ */
+function convertGeminiToolConfig(
+	toolChoice: unknown,
+): Record<string, unknown> | null {
+	if (toolChoice === "auto") {
+		return { functionCallingConfig: { mode: "AUTO" } };
+	}
+	if (toolChoice === "required") {
+		return { functionCallingConfig: { mode: "ANY" } };
+	}
+	if (toolChoice === "none") {
+		return { functionCallingConfig: { mode: "NONE" } };
+	}
+	if (isRecord(toolChoice) && toolChoice.type === "function") {
+		const fn = isRecord(toolChoice.function) ? toolChoice.function : {};
+		const name = typeof fn.name === "string" ? fn.name : "";
+		if (name !== "") {
+			return {
+				functionCallingConfig: { mode: "ANY", allowedFunctionNames: [name] },
+			};
+		}
+	}
+	if (toolChoice !== undefined && toolChoice !== null) {
+		console.warn("[format-converter] dropped unsupported tool_choice", {
+			toolChoiceType: isRecord(toolChoice)
+				? String(toolChoice.type ?? "unknown")
+				: String(toolChoice),
+		});
+	}
+	return null;
+}
+
+/**
+ * Builds generationConfig from the chat sampling / output fields. Nothing is
+ * defaulted: absent fields stay absent (no maxOutputTokens fallback — the
+ * upstream has its own model default). thinkingConfig is only present when a
+ * thinkingLevel mapped (see GEMINI_THINKING_LEVELS).
+ */
+function buildGeminiGenerationConfig(
+	body: OpenAIChatRequest,
+): Record<string, unknown> | undefined {
+	const config: Record<string, unknown> = {};
+	const maxTokens = body.max_completion_tokens ?? body.max_tokens;
+	if (typeof maxTokens === "number" && Number.isFinite(maxTokens)) {
+		config.maxOutputTokens = maxTokens;
+	}
+	if (body.temperature !== undefined) {
+		config.temperature = body.temperature;
+	}
+	if (body.top_p !== undefined) {
+		config.topP = body.top_p;
+	}
+	// `stop` accepts a string or a list; an empty list is a no-op and is not sent.
+	let stop: unknown[] = [];
+	if (Array.isArray(body.stop)) {
+		stop = body.stop;
+	} else if (body.stop) {
+		stop = [body.stop];
+	}
+	if (stop.length > 0) {
+		config.stopSequences = stop;
+	}
+	const responseFormat = body.response_format;
+	if (isRecord(responseFormat)) {
+		if (responseFormat.type === "json_object") {
+			config.responseMimeType = "application/json";
+		} else if (responseFormat.type === "json_schema") {
+			const jsonSchema = isRecord(responseFormat.json_schema)
+				? responseFormat.json_schema
+				: {};
+			config.responseMimeType = "application/json";
+			config.responseJsonSchema = normalizeGeminiSchema(jsonSchema.schema);
+		}
+	}
+	const thinkingLevel = resolveGeminiThinkingLevel(
+		extractReasoningEffort(body),
+	);
+	if (thinkingLevel !== null) {
+		config.thinkingConfig = { thinkingLevel, includeThoughts: true };
+	}
+	return Object.keys(config).length > 0 ? config : undefined;
+}
+
+/**
+ * Converts an OpenAI chat completion request body into a Gemini
+ * generateContent request body (design D5):
+ *   - system / developer messages are hoisted into a single systemInstruction
+ *     text part, joined with "\n\n" like the Anthropic leg;
+ *   - user → role "user", assistant → role "model", one content per message;
+ *     an assistant message with neither content nor tool calls yields nothing;
+ *   - tool_calls → functionCall parts, and the turn's tool messages become ONE
+ *     role "user" content of functionResponse parts directly after that model
+ *     content, in tool_calls order (research Q3). A user message that sits
+ *     between the two in the chat history is held back until that content is
+ *     emitted, so the pair is never split. Each tool_call_id is looked up in
+ *     the nearest preceding assistant tool_calls; an unmatched id drops that
+ *     part with a warning;
+ *   - tools → functionDeclarations, tool_choice → toolConfig;
+ *   - max tokens / sampling / stop / response_format → generationConfig, and
+ *     reasoning_effort → thinkingConfig.thinkingLevel — sent only when a level
+ *     maps ("none", numeric, unknown or absent effort emit no thinkingConfig
+ *     at all, so non-thinking models are never rejected for it);
+ *   - id replay (design D5, tightened 2026-11-26): a tool_call id reaches
+ *     functionCall.id / functionResponse.id only when it is not
+ *     gateway-generated (`call_<n>`) AND the assistant message decoded at
+ *     least one thought-signature token;
+ *   - thought signatures (design D13): the assistant message's internal
+ *     `thought_signature` carrier — only anthropicToGeminiRequest sets it — is
+ *     decoded and replayed: an `fc` token onto the functionCall part with the
+ *     same tool call id (no match → dropped), a `fin` token onto the last part
+ *     of that content without one. Once contents are complete, the first
+ *     functionCall part of every model content in the CURRENT turn that still
+ *     has no signature gets the upstream's documented dummy value — a history
+ *     bridged from another model would otherwise fail the upstream's
+ *     signature validation with a 400 (research Q2.2 / Q2.5). Model contents
+ *     of earlier turns are left alone: the upstream does not validate them.
+ */
+export function openaiToGeminiRequest(
+	body: OpenAIChatRequest,
+): Record<string, unknown> {
+	const systemParts: string[] = [];
+	const contents: GeminiContent[] = [];
+	let activeCalls: readonly GeminiToolCallRef[] = [];
+	const pendingResponses = new Map<
+		string,
+		{ part: GeminiPart; order: number }
+	>();
+	const heldUserContents: GeminiContent[] = [];
+
+	// Closes the current function-call turn: the functionResponse content
+	// first, then the user contents held back behind it.
+	const resolveTurn = (): void => {
+		if (pendingResponses.size > 0) {
+			const parts = [...pendingResponses.values()]
+				.sort((a, b) => a.order - b.order)
+				.map((entry) => entry.part);
+			contents.push({ role: "user", parts });
+			pendingResponses.clear();
+		}
+		contents.push(...heldUserContents);
+		heldUserContents.splice(0);
+	};
+
+	for (const msg of Array.isArray(body.messages) ? body.messages : []) {
+		if (!isRecord(msg)) {
+			continue;
+		}
+		switch (msg.role) {
+			case "system":
+			case "developer":
+				systemParts.push(joinGeminiText(msg.content, "\n"));
+				break;
+			case "assistant": {
+				resolveTurn();
+				const signatures = decodeThoughtSignatureCarrier(msg.thought_signature);
+				const { content, calls } = convertAssistantMessageToGemini(
+					msg,
+					signatures,
+				);
+				if (content) {
+					contents.push(content);
+				}
+				activeCalls = calls;
+				break;
+			}
+			case "tool": {
+				const callId =
+					typeof msg.tool_call_id === "string" ? msg.tool_call_id : "";
+				const call = activeCalls.find((candidate) => candidate.id === callId);
+				if (!call) {
+					console.warn("[format-converter] dropped unmatched tool message", {
+						toolCallId: callId,
+					});
+					break;
+				}
+				if (pendingResponses.has(callId)) {
+					console.warn("[format-converter] dropped duplicate tool message", {
+						toolCallId: callId,
+					});
+					break;
+				}
+				const functionResponse: Record<string, unknown> = {
+					name: call.name,
+					response: { content: joinGeminiText(msg.content, "") },
+				};
+				if (call.writeId) {
+					functionResponse.id = callId;
+				}
+				pendingResponses.set(callId, {
+					part: { functionResponse },
+					order: call.order,
+				});
+				break;
+			}
+			default: {
+				const content: GeminiContent = {
+					role: "user",
+					parts: convertUserContentToGemini(msg.content),
+				};
+				if (activeCalls.length > 0) {
+					heldUserContents.push(content);
+				} else {
+					contents.push(content);
+				}
+			}
+		}
+	}
+	resolveTurn();
+	// Dummy fallback (design D13): what the carriers could not supply for the
+	// current turn, so a bridged function call is never rejected for a missing
+	// signature. Real signatures are never overwritten.
+	injectDummyThoughtSignatures(contents);
+
+	const result: Record<string, unknown> = {};
+	if (systemParts.length > 0) {
+		const systemText = systemParts.join("\n\n");
+		if (systemText.trim() !== "") {
+			result.systemInstruction = { parts: [{ text: systemText }] };
+		}
+	}
+	result.contents = contents;
+
+	const declarations = convertGeminiToolDeclarations(body.tools);
+	if (declarations.length > 0) {
+		result.tools = [{ functionDeclarations: declarations }];
+		const toolConfig = convertGeminiToolConfig(body.tool_choice);
+		if (toolConfig) {
+			result.toolConfig = toolConfig;
+		}
+	}
+
+	const generationConfig = buildGeminiGenerationConfig(body);
+	if (generationConfig) {
+		result.generationConfig = generationConfig;
+	}
+
+	const geminiShaped = GEMINI_SHAPED_REQUEST_KEYS.filter(
+		(key) => body[key] !== undefined && body[key] !== null,
+	);
+	if (geminiShaped.length > 0) {
+		console.warn("[format-converter] dropped gemini-shaped request fields", {
+			fields: geminiShaped,
+		});
+	}
+	return result;
+}
+
+// --- Gemini response side: GenerateContentResponse → chat hub ---
+//
+// One GenerateContentResponse becomes one chat completion (geminiToOpenaiResponse)
+// or, per SSE frame, chat chunks — one per part
+// (createGeminiToOpenaiStreamTransform). Both paths run on the same readers, so
+// they cannot drift:
+//   readGeminiResponseParts — candidate content → text / thought / functionCall
+//   mapGeminiFinishReason   — finishReason → finish_reason [+ finish_message]
+//   geminiUsageToChat       — usageMetadata → OpenAI usage (design D6)
+//
+// thoughtSignature is the one upstream field that is read without reaching
+// the chat shape: readGeminiResponseParts keeps it on the classified part so
+// the D13 carriers can pick it up — collectGeminiThoughtSignatures for the
+// non-stream response, the opt-in `thought_signature` chunk field of the
+// stream transform. The output is still built field by field, so no other
+// upstream metadata (safetyRatings, citationMetadata, groundingMetadata, …)
+// leaks through either.
+
+/**
+ * A classified part's non-empty upstream `thoughtSignature`. Present only
+ * when the upstream sent one; nothing in the chat shape is derived from it.
+ */
+type GeminiPartSignature = { thoughtSignature?: string };
+
+/**
+ * One classified part of a candidate's content, in content order. A function
+ * call's `index` is its ordinal among the response's functionCall parts — the
+ * chat streaming tool_calls index and the `n` of a generated `call_<n>` id.
+ * `id` is that chat id (geminiToolCallId in gemini-thought-signature.ts, the
+ * single implementation — the D13 collection keys signatures by it).
+ */
+type GeminiResponsePart =
+	| ({ kind: "text"; text: string } & GeminiPartSignature)
+	| ({ kind: "thought"; text: string } & GeminiPartSignature)
+	| {
+			kind: "function_call";
+			index: number;
+			id: string;
+			name: string;
+			/** JSON string — the chat tool_calls[].function.arguments form. */
+			arguments: string;
+			thoughtSignature?: string;
+	  };
+
+/**
+ * Reads candidates[n].content.parts in order. A functionCall part becomes one
+ * function_call entry with its args as a JSON string (a non-object `args`
+ * degrades to {}). A nameless functionCall cannot be executed by any client
+ * and is dropped with a warning — it still consumes its index. Text parts
+ * split on `thought === true`; any other part kind (inlineData, executableCode,
+ * …) has no chat-side mapping and is skipped silently, like the unmapped block
+ * kinds on the Anthropic leg. A candidate without content yields nothing (a
+ * finish-only frame is normal); a content whose `parts` is not an array is
+ * malformed and warned. Never throws.
+ * `functionCalls` counts the functionCall parts met, dropped ones included —
+ * the stream transform carries it into the next frame's `firstCallIndex`.
+ *
+ * A part's non-empty `thoughtSignature` rides on its classified part (design
+ * D13) and nowhere else. That makes a signed part of an otherwise unmapped
+ * kind (a bare thoughtSignature, inlineData, …) an EMPTY text part: empty, so
+ * it adds no text to the message and no chunk to the default stream — only
+ * the signature carriers see it. This reader is the one classification both
+ * carriers and the collection agree on; a signature on a dropped call is
+ * dropped with the call.
+ */
+function readGeminiResponseParts(
+	candidate: unknown,
+	firstCallIndex: number,
+): { parts: GeminiResponsePart[]; functionCalls: number } {
+	const parts: GeminiResponsePart[] = [];
+	let functionCalls = 0;
+	const content = isRecord(candidate) ? candidate.content : undefined;
+	if (content === undefined || content === null) {
+		return { parts, functionCalls };
+	}
+	const rawParts = isRecord(content) ? content.parts : undefined;
+	if (!Array.isArray(rawParts)) {
+		console.warn("[format-converter] dropped malformed candidate content", {
+			reason: "parts_not_an_array",
+		});
+		return { parts, functionCalls };
+	}
+	for (const raw of rawParts) {
+		if (!isRecord(raw)) {
+			console.warn("[format-converter] dropped malformed response part", {
+				reason: "not_an_object",
+			});
+			continue;
+		}
+		const thoughtSignature =
+			typeof raw.thoughtSignature === "string" && raw.thoughtSignature !== ""
+				? raw.thoughtSignature
+				: undefined;
+		// The key is added only when there is a signature (no `undefined` keys).
+		const signed = <T extends object>(part: T): T =>
+			thoughtSignature === undefined ? part : { ...part, thoughtSignature };
+		if (raw.functionCall !== undefined && raw.functionCall !== null) {
+			const index = firstCallIndex + functionCalls;
+			functionCalls++;
+			const fn = isRecord(raw.functionCall) ? raw.functionCall : undefined;
+			const name = typeof fn?.name === "string" ? fn.name : "";
+			if (fn === undefined || name === "") {
+				console.warn("[format-converter] dropped unusable functionCall part", {
+					reason: fn === undefined ? "not_an_object" : "missing_function_name",
+					index,
+				});
+				continue;
+			}
+			parts.push(
+				signed({
+					kind: "function_call",
+					index,
+					id: geminiToolCallId(fn.id, index),
+					name,
+					arguments: JSON.stringify(isRecord(fn.args) ? fn.args : {}),
+				}),
+			);
+			continue;
+		}
+		if (typeof raw.text === "string") {
+			parts.push(
+				signed(
+					raw.thought === true
+						? { kind: "thought", text: raw.text }
+						: { kind: "text", text: raw.text },
+				),
+			);
+		} else if (thoughtSignature !== undefined) {
+			parts.push({ kind: "text", text: "", thoughtSignature });
+		}
+	}
+	return { parts, functionCalls };
+}
+
+/**
+ * Candidate.finishReason → chat finish_reason (design D6): STOP → stop,
+ * MAX_TOKENS → length. Every other reason (SAFETY, RECITATION,
+ * MALFORMED_FUNCTION_CALL, …) → stop plus the verbatim reason in the choice's
+ * `finish_message` extension field — never as a note inside message.content,
+ * which would pollute the text and the tool-call chain. An absent reason is a
+ * plain stop. Matched case-insensitively; `finish_message` keeps the raw value.
+ *
+ * Tool-call upgrade (design D6, 2026-11-27): Gemini has no explicit "tool_use"
+ * stop reason, but OpenAI semantics say a response that called a tool ends
+ * with `finish_reason: "tool_calls"`. So `hasFunctionCalls` — "this response
+ * produced at least one tool_call" — turns STOP into `tool_calls`. Only STOP
+ * is upgraded: MAX_TOKENS stays `length` (truncated output is the more
+ * important fact) and every other reason keeps `stop` + `finish_message`.
+ * Without the upgrade the chat→anthropic leg maps the step to `end_turn`, and
+ * a client whose tool loop is driven by `stop_reason === "tool_use"` would
+ * never run the tool.
+ */
+function mapGeminiFinishReason(
+	finishReason: unknown,
+	hasFunctionCalls: boolean,
+): {
+	finish_reason: string;
+	finish_message?: string;
+} {
+	if (typeof finishReason !== "string" || finishReason === "") {
+		return { finish_reason: "stop" };
+	}
+	switch (finishReason.toUpperCase()) {
+		case "STOP":
+			return { finish_reason: hasFunctionCalls ? "tool_calls" : "stop" };
+		case "MAX_TOKENS":
+			return { finish_reason: "length" };
+		default:
+			return { finish_reason: "stop", finish_message: finishReason };
+	}
+}
+
+/**
+ * promptFeedback.blockReason when the prompt was blocked, else undefined.
+ */
+function readGeminiBlockReason(
+	geminiBody: Record<string, unknown>,
+): string | undefined {
+	const feedback = geminiBody.promptFeedback;
+	if (!isRecord(feedback)) {
+		return undefined;
+	}
+	const blockReason = feedback.blockReason;
+	return typeof blockReason === "string" && blockReason !== ""
+		? blockReason
+		: undefined;
+}
+
+/** The model a GenerateContentResponse reports (`modelVersion`), "" when none. */
+function readGeminiResponseModel(geminiBody: Record<string, unknown>): string {
+	for (const value of [geminiBody.modelVersion, geminiBody.model]) {
+		if (typeof value === "string" && value !== "") {
+			return value;
+		}
+	}
+	return "";
+}
+
+function readGeminiTokenCount(value: unknown): number | undefined {
+	if (typeof value === "number") {
+		return Number.isFinite(value) ? value : undefined;
+	}
+	if (typeof value === "string" && value.trim() !== "") {
+		const parsed = Number(value);
+		return Number.isFinite(parsed) ? parsed : undefined;
+	}
+	return undefined;
+}
+
+/**
+ * usageMetadata → OpenAI usage (design D6). The ONE mapping for the non-stream
+ * response and for both terminal chunks of the stream:
+ *   prompt_tokens     = promptTokenCount + toolUsePromptTokenCount
+ *                       (promptTokenCount already includes cached tokens)
+ *   completion_tokens = candidatesTokenCount + thoughtsTokenCount
+ *                       (candidatesTokenCount excludes thoughts)
+ *   total_tokens      = totalTokenCount, the upstream value verbatim — it also
+ *                       covers the tool-use prompt, so it is NOT prompt +
+ *                       completion; that sum is only the fallback when absent
+ *   prompt_tokens_details.cached_tokens          = cachedContentTokenCount
+ *   completion_tokens_details.reasoning_tokens   = thoughtsTokenCount
+ * The detail objects are emitted only when the upstream reported the counter:
+ * an absent counter stays absent (NULL downstream), a reported 0 is data.
+ * Gemini has no cache-write counter, so cache_creation is never produced.
+ * Returns undefined when nothing was reported at all — no zero usage is made up.
+ */
+function geminiUsageToChat(
+	usageMetadata: unknown,
+): Record<string, unknown> | undefined {
+	if (!isRecord(usageMetadata)) {
+		return undefined;
+	}
+	const prompt = readGeminiTokenCount(usageMetadata.promptTokenCount);
+	const toolUsePrompt = readGeminiTokenCount(
+		usageMetadata.toolUsePromptTokenCount,
+	);
+	const candidates = readGeminiTokenCount(usageMetadata.candidatesTokenCount);
+	const thoughts = readGeminiTokenCount(usageMetadata.thoughtsTokenCount);
+	const total = readGeminiTokenCount(usageMetadata.totalTokenCount);
+	const cached = readGeminiTokenCount(usageMetadata.cachedContentTokenCount);
+	if (
+		prompt === undefined &&
+		toolUsePrompt === undefined &&
+		candidates === undefined &&
+		thoughts === undefined &&
+		total === undefined &&
+		cached === undefined
+	) {
+		return undefined;
+	}
+	const promptTokens = (prompt ?? 0) + (toolUsePrompt ?? 0);
+	const completionTokens = (candidates ?? 0) + (thoughts ?? 0);
+	const result: Record<string, unknown> = {
+		prompt_tokens: promptTokens,
+		completion_tokens: completionTokens,
+		total_tokens: total ?? promptTokens + completionTokens,
+	};
+	if (cached !== undefined) {
+		result.prompt_tokens_details = { cached_tokens: cached };
+	}
+	if (thoughts !== undefined) {
+		result.completion_tokens_details = { reasoning_tokens: thoughts };
+	}
+	return result;
+}
+
+/**
+ * Converts a Gemini GenerateContentResponse body into an OpenAI chat
+ * completion response body (design D6):
+ *   - candidates[0].content.parts: text parts concatenated → message.content
+ *     (a string, "" when there is none); `thought: true` parts concatenated →
+ *     message.reasoning_content (key omitted when empty); functionCall parts →
+ *     message.tool_calls, id per geminiToolCallId;
+ *   - finishReason per mapGeminiFinishReason — STOP → stop, MAX_TOKENS →
+ *     length, anything else → stop + finish_message with the raw reason; a
+ *     STOP response that produced at least one tool_call ends as
+ *     `finish_reason: "tool_calls"` (tool-call upgrade, design D6);
+ *   - an empty response with promptFeedback.blockReason (the prompt was
+ *     blocked) → finish_reason "content_filter" + finish_message with the raw
+ *     blockReason;
+ *   - usageMetadata per geminiUsageToChat.
+ * Concatenation uses no separator, so the streamed deltas of the same response
+ * concatenate to exactly this message. The input is never mutated.
+ */
+export function geminiToOpenaiResponse(
+	geminiBody: Record<string, unknown>,
+): Record<string, unknown> {
+	const body = isRecord(geminiBody) ? geminiBody : {};
+	const candidate = Array.isArray(body.candidates)
+		? body.candidates[0]
+		: undefined;
+	const { parts } = readGeminiResponseParts(candidate, 0);
+
+	let text = "";
+	let reasoning = "";
+	const toolCalls: Array<Record<string, unknown>> = [];
+	for (const part of parts) {
+		if (part.kind === "function_call") {
+			toolCalls.push({
+				id: part.id,
+				type: "function",
+				function: { name: part.name, arguments: part.arguments },
+			});
+		} else if (part.kind === "thought") {
+			reasoning += part.text;
+		} else {
+			text += part.text;
+		}
+	}
+
+	const message: Record<string, unknown> = { role: "assistant", content: text };
+	if (reasoning !== "") {
+		message.reasoning_content = reasoning;
+	}
+	if (toolCalls.length > 0) {
+		message.tool_calls = toolCalls;
+	}
+
+	const blockReason = readGeminiBlockReason(body);
+	const finish =
+		text === "" && toolCalls.length === 0 && blockReason !== undefined
+			? { finish_reason: "content_filter", finish_message: blockReason }
+			: mapGeminiFinishReason(
+					isRecord(candidate) ? candidate.finishReason : undefined,
+					// the response produced at least one tool_call
+					toolCalls.length > 0,
+				);
+
+	const choice: Record<string, unknown> = {
+		index: 0,
+		message,
+		finish_reason: finish.finish_reason,
+	};
+	if (finish.finish_message !== undefined) {
+		choice.finish_message = finish.finish_message;
+	}
+
+	const result: Record<string, unknown> = {
+		id: `chatcmpl-${crypto.randomUUID()}`,
+		object: "chat.completion",
+		created: Math.floor(Date.now() / 1000),
+		model: readGeminiResponseModel(body),
+		choices: [choice],
+	};
+	const usage = geminiUsageToChat(body.usageMetadata);
+	if (usage) {
+		result.usage = usage;
+	}
+	return result;
+}
+
+/**
+ * Creates a TransformStream that converts a Gemini `alt=sse` stream — `data:
+ * {GenerateContentResponse}` frames arriving as arbitrary byte chunks — into
+ * OpenAI chat completion SSE chunks (design D7).
+ *
+ * Frame sequence:
+ *   - the first valid data frame emits the `delta: { role: "assistant" }`
+ *     chunk; after that one chunk per part, in content order: a text part →
+ *     `delta.content`, a `thought: true` part → `delta.reasoning_content`
+ *     (empty texts are skipped), a functionCall part → ONE `delta.tool_calls`
+ *     entry carrying the complete call `{ index, id, type, function: { name,
+ *     arguments } }` (a functionCall always arrives whole in one frame). The
+ *     id follows geminiToolCallId; `index` is the part's ordinal among the
+ *     response's functionCall parts, carried across frames;
+ *   - the frame carrying candidates[0].finishReason ends the stream: the
+ *     finish chunk (`finish_reason`, plus `finish_message` per
+ *     mapGeminiFinishReason; STOP reads as `tool_calls` when a functionCall
+ *     part was emitted anywhere earlier in this response) → ONE usage tail
+ *     chunk in the OpenAI
+ *     `include_usage` shape (`choices: []` + `usage`) → `data: [DONE]`
+ *     exactly once. Usage is geminiUsageToChat of the LAST usageMetadata seen
+ *     — never accumulated across frames — and is omitted when the upstream
+ *     reported none. It rides the finish chunk too: the chat→anthropic leg
+ *     reads usage off the finish chunk and drops the empty-choices tail, so a
+ *     tail-only usage would bill that diagonal as zero (spec §3.1 keeps the
+ *     complete usage on the single terminal chunk for the same reason);
+ *   - a frame whose promptFeedback.blockReason is set and that carries no
+ *     visible output → the same termination with `finish_reason:
+ *     "content_filter"` + `finish_message` = the raw blockReason;
+ *   - an in-stream error payload (`{"error": …}`) → one terminal chunk with
+ *     `finish_reason: "stop"` + `[DONE]` + warn, no usage (the stream is
+ *     already 200; a hanging client is worse than a degraded end).
+ * `flush()` emits nothing: a stream that ends without a finishReason frame is
+ * left unterminated — no finish chunk and no `[DONE]` are invented. A dirty
+ * frame (invalid JSON, not an object, nothing of a GenerateContentResponse in
+ * it) is skipped with a warning; nothing here ever throws.
+ *
+ * Thought signatures (design D13, opt-in): with `opts.emitThoughtSignatures`
+ * every part carrying a non-empty upstream `thoughtSignature` also puts a
+ * top-level `thought_signature` field on ITS OWN chunk — `{ slot: "fc", id,
+ * value }` for a functionCall part (`id` is that call's chat tool_calls id),
+ * `{ slot: "fin", value }` for any other signed part. A signed part that
+ * produces no chunk of its own (the empty text part streaming uses for a
+ * signature) emits one chunk carrying nothing but the field (`delta: {}`).
+ * The field is read by createOpenaiToAnthropicStreamTransform — the second hop
+ * of the anthropic inbound leg. With the option absent or false no
+ * `thought_signature` key is emitted anywhere. Reassembled over a whole
+ * stream, the fields are what collectGeminiThoughtSignatures yields for the
+ * same response as one body: every non-call signature is a `fin` and the
+ * consumer keeps the last one.
+ */
+export function createGeminiToOpenaiStreamTransform(opts?: {
+	emitThoughtSignatures?: boolean;
+}): TransformStream<Uint8Array, Uint8Array> {
+	const emitSignatures = opts?.emitThoughtSignatures === true;
+	let buffer = "";
+	let messageId = "";
+	let model = "";
+	let sentFirstChunk = false;
+	let finished = false;
+	let doneSent = false;
+	// Last usageMetadata seen, replaced (not merged) by every later one.
+	let lastUsageMetadata: unknown;
+	// Response-wide ordinal of the next functionCall part.
+	let nextCallIndex = 0;
+	// Response-wide: a functionCall part was emitted earlier in this stream
+	// (the finishReason frame usually carries no parts, so the terminal chunk
+	// cannot know on its own whether the response called a tool).
+	let emittedFunctionCall = false;
+	const encoder = new TextEncoder();
+	const decoder = new TextDecoder();
+
+	const baseChunk = () => ({
+		id: messageId,
+		object: "chat.completion.chunk",
+		created: Math.floor(Date.now() / 1000),
+		model,
+	});
+
+	const emit = (
+		controller: TransformStreamDefaultController<Uint8Array>,
+		chunk: Record<string, unknown>,
+	): void => {
+		controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+	};
+
+	// The D13 carrier chunk of a signed part that has no chunk of its own.
+	const signatureOnlyChunk = (thoughtSignature: Record<string, unknown>) => ({
+		...baseChunk(),
+		choices: [{ index: 0, delta: {}, finish_reason: null }],
+		thought_signature: thoughtSignature,
+	});
+
+	const emitFirstChunk = (
+		controller: TransformStreamDefaultController<Uint8Array>,
+	): void => {
+		if (sentFirstChunk) {
+			return;
+		}
+		sentFirstChunk = true;
+		if (!messageId) {
+			messageId = `chatcmpl-${crypto.randomUUID()}`;
+		}
+		emit(controller, {
+			...baseChunk(),
+			choices: [
+				{ index: 0, delta: { role: "assistant" }, finish_reason: null },
+			],
+		});
+	};
+
+	const emitDone = (
+		controller: TransformStreamDefaultController<Uint8Array>,
+	): void => {
+		if (doneSent) {
+			return;
+		}
+		doneSent = true;
+		controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+	};
+
+	// The terminal sequence of a normally finished stream (see the doc comment).
+	const emitFinish = (
+		controller: TransformStreamDefaultController<Uint8Array>,
+		finish: { finish_reason: string; finish_message?: string },
+	): void => {
+		if (finished) {
+			return;
+		}
+		finished = true;
+		const choice: Record<string, unknown> = {
+			index: 0,
+			delta: {},
+			finish_reason: finish.finish_reason,
+		};
+		if (finish.finish_message !== undefined) {
+			choice.finish_message = finish.finish_message;
+		}
+		const finishChunk: Record<string, unknown> = {
+			...baseChunk(),
+			choices: [choice],
+		};
+		const usage = geminiUsageToChat(lastUsageMetadata);
+		if (usage) {
+			finishChunk.usage = usage;
+		}
+		emit(controller, finishChunk);
+		if (usage) {
+			emit(controller, { ...baseChunk(), choices: [], usage });
+		}
+		emitDone(controller);
+	};
+
+	const handleFrame = (
+		data: Record<string, unknown>,
+		controller: TransformStreamDefaultController<Uint8Array>,
+	): void => {
+		if (finished) {
+			return;
+		}
+		if (data.usageMetadata !== undefined && data.usageMetadata !== null) {
+			if (isRecord(data.usageMetadata)) {
+				lastUsageMetadata = data.usageMetadata;
+			} else {
+				console.warn("[format-converter] dropped malformed usageMetadata", {
+					reason: "not_an_object",
+				});
+			}
+		}
+		if (!model) {
+			model = readGeminiResponseModel(data);
+		}
+
+		// In-stream upstream error → one terminal chunk + warn (design D7).
+		if (data.error !== undefined && data.error !== null) {
+			const err = isRecord(data.error) ? data.error : undefined;
+			console.warn("[format-converter] upstream stream error", {
+				error_type:
+					typeof err?.status === "string"
+						? err.status
+						: typeof err?.code === "number"
+							? String(err.code)
+							: "unknown",
+				error_message:
+					typeof err?.message === "string"
+						? err.message
+						: typeof data.error === "string"
+							? data.error
+							: "",
+			});
+			finished = true;
+			emitFirstChunk(controller);
+			emit(controller, {
+				...baseChunk(),
+				choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+			});
+			emitDone(controller);
+			return;
+		}
+
+		emitFirstChunk(controller);
+
+		const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+		const candidate = candidates[0];
+		const { parts, functionCalls } = readGeminiResponseParts(
+			candidate,
+			nextCallIndex,
+		);
+		nextCallIndex += functionCalls;
+
+		// One chunk per part, in content order. This is the per-part emission
+		// point: with emitThoughtSignatures a part's signature rides on the
+		// chunk of its own part, as the top-level `thought_signature` field.
+		for (const part of parts) {
+			const signatureField =
+				emitSignatures && part.thoughtSignature !== undefined
+					? part.kind === "function_call"
+						? { slot: "fc", id: part.id, value: part.thoughtSignature }
+						: { slot: "fin", value: part.thoughtSignature }
+					: undefined;
+			let delta: Record<string, unknown>;
+			if (part.kind === "function_call") {
+				emittedFunctionCall = true;
+				delta = {
+					tool_calls: [
+						{
+							index: part.index,
+							id: part.id,
+							type: "function",
+							function: { name: part.name, arguments: part.arguments },
+						},
+					],
+				};
+			} else if (part.kind === "thought") {
+				if (part.text === "") {
+					if (signatureField !== undefined) {
+						emit(controller, signatureOnlyChunk(signatureField));
+					}
+					continue;
+				}
+				delta = { reasoning_content: part.text };
+			} else {
+				if (part.text === "") {
+					if (signatureField !== undefined) {
+						emit(controller, signatureOnlyChunk(signatureField));
+					}
+					continue;
+				}
+				delta = { content: part.text };
+			}
+			emit(controller, {
+				...baseChunk(),
+				choices: [{ index: 0, delta, finish_reason: null }],
+				// No key at all without the option — the chunk stays byte-identical.
+				...(signatureField !== undefined && {
+					thought_signature: signatureField,
+				}),
+			});
+		}
+
+		// An empty frame whose prompt was blocked terminates as content_filter
+		// (same precedence as geminiToOpenaiResponse); otherwise the frame's
+		// finishReason does.
+		const hasVisibleOutput = parts.some(
+			(part) =>
+				part.kind === "function_call" ||
+				(part.kind === "text" && part.text !== ""),
+		);
+		const blockReason = readGeminiBlockReason(data);
+		if (!hasVisibleOutput && blockReason !== undefined) {
+			emitFinish(controller, {
+				finish_reason: "content_filter",
+				finish_message: blockReason,
+			});
+			return;
+		}
+		const finishReason = isRecord(candidate)
+			? candidate.finishReason
+			: undefined;
+		if (typeof finishReason === "string" && finishReason !== "") {
+			emitFinish(
+				controller,
+				mapGeminiFinishReason(finishReason, emittedFunctionCall),
+			);
+		}
+	};
+
+	const handleLine = (
+		line: string,
+		controller: TransformStreamDefaultController<Uint8Array>,
+	): void => {
+		const payload = line.slice(5).trim();
+		// Bare keep-alives and an OpenAI-style [DONE] some relays append are
+		// not frames (same as the sibling transforms); the finishReason frame
+		// is the only end signal.
+		if (!payload || payload === "[DONE]") {
+			return;
+		}
+		let data: unknown;
+		try {
+			data = JSON.parse(payload);
+		} catch {
+			console.warn("[format-converter] skipped invalid stream frame", {
+				reason: "invalid_json",
+			});
+			return;
+		}
+		if (!isRecord(data)) {
+			console.warn("[format-converter] skipped invalid stream frame", {
+				reason: "not_an_object",
+			});
+			return;
+		}
+		if (
+			!("candidates" in data) &&
+			!("usageMetadata" in data) &&
+			!("promptFeedback" in data) &&
+			!("error" in data)
+		) {
+			console.warn("[format-converter] skipped invalid stream frame", {
+				reason: "unexpected_shape",
+			});
+			return;
+		}
+		if (
+			"candidates" in data &&
+			data.candidates !== null &&
+			!Array.isArray(data.candidates)
+		) {
+			console.warn("[format-converter] skipped invalid stream frame", {
+				reason: "candidates_not_an_array",
+			});
+			return;
+		}
+		handleFrame(data, controller);
+	};
+
+	return new TransformStream({
+		transform(chunk, controller) {
+			buffer += decoder.decode(chunk, { stream: true });
+			let newlineIndex = buffer.indexOf("\n");
+			while (newlineIndex !== -1) {
+				const line = buffer.slice(0, newlineIndex).trim();
+				buffer = buffer.slice(newlineIndex + 1);
+				if (line.startsWith("data:")) {
+					try {
+						handleLine(line, controller);
+					} catch (error) {
+						// Fail-open: one bad frame never takes the stream down
+						console.warn(
+							"[format-converter] skipped unprocessable stream frame",
+							{
+								error: error instanceof Error ? error.message : String(error),
+							},
+						);
+					}
+				}
+				newlineIndex = buffer.indexOf("\n");
+			}
+		},
+		// Deliberately no flush(): see the doc comment.
+	});
 }

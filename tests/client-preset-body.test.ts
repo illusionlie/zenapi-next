@@ -219,6 +219,56 @@ describe("applyClientPreset.transformBody — stream forcing and shape guard", (
 		expect(body.stream).toBeUndefined();
 		expect(body.tools).toBeUndefined();
 	});
+
+	// 任务 11-06 design D10：gemini 目标在预设引擎里走 custom 同款的「仅头生效」
+	// 分支——不强制上游流式、不往 body 注入工具（chat 形状的定义落到 gemini
+	// 形状的 body 上是错的，且聚合器没有 gemini 协议分支）。
+	it("gemini target: never forces streaming and never touches a body of any shape (design D10)", () => {
+		for (const isStream of [false, true]) {
+			const applied = applyClientPreset("opencode_zen_v1", {
+				targetFormat: "gemini",
+				parsedBody: { model: "m", messages: CHAT_MESSAGES },
+				isStream,
+			});
+			expect(applied).not.toBeNull();
+			// the chat path would force streaming for a non-stream client
+			expect(applied?.forceUpstreamStream).toBe(false);
+
+			// a chat-shaped body (messages) — the shape the chat gate accepts
+			const chatShaped: Record<string, unknown> = {
+				model: "m",
+				messages: CHAT_MESSAGES,
+			};
+			const chatBefore = JSON.stringify(chatShaped);
+			expect(applied?.transformBody(chatShaped)).toBe(false);
+			expect(JSON.stringify(chatShaped)).toBe(chatBefore);
+			expect(chatShaped.stream).toBeUndefined();
+			expect(chatShaped.tools).toBeUndefined();
+
+			// a gemini-shaped body — what buildChannelRequest hands over
+			const geminiShaped: Record<string, unknown> = {
+				contents: [{ role: "user", parts: [{ text: "hi" }] }],
+			};
+			const geminiBefore = JSON.stringify(geminiShaped);
+			expect(applied?.transformBody(geminiShaped)).toBe(false);
+			expect(JSON.stringify(geminiShaped)).toBe(geminiBefore);
+		}
+
+		// sanity: the same chat-shaped body IS rewritten on the chat path
+		const chatPath = applyClientPreset("opencode_zen_v1", {
+			targetFormat: "openai",
+			parsedBody: { model: "m", messages: CHAT_MESSAGES },
+			isStream: false,
+		});
+		expect(chatPath?.forceUpstreamStream).toBe(true);
+		const rewritten: Record<string, unknown> = {
+			model: "m",
+			messages: CHAT_MESSAGES,
+		};
+		expect(chatPath?.transformBody(rewritten)).toBe(true);
+		expect(rewritten.stream).toBe(true);
+		expect(toolNames(rewritten.tools)).toContain("bash");
+	});
 });
 
 describe("buildChannelRequest × preset — end-to-end body compliance", () => {

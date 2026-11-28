@@ -47,7 +47,7 @@ const OVERRIDE_REASON_MESSAGES: Record<string, string> = {
 	not_object:
 		"endpoint_overrides must be an object keyed by api format, or null to clear all",
 	unknown_key:
-		"endpoint_overrides keys must be within the {openai, responses, anthropic} whitelist",
+		"endpoint_overrides keys must be within the {openai, responses, anthropic, gemini} whitelist",
 	custom_key:
 		"custom format cannot have an endpoint override (base_url is the full URL)",
 	undeclared_format:
@@ -135,6 +135,7 @@ const FORMAT_WHITELIST: readonly ChannelApiFormat[] = [
 	"openai",
 	"responses",
 	"anthropic",
+	"gemini",
 	"custom",
 ];
 

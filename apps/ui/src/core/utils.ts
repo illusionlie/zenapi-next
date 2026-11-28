@@ -47,6 +47,7 @@ const API_FORMAT_WHITELIST: readonly string[] = [
 	"anthropic",
 	"custom",
 	"responses",
+	"gemini",
 ];
 
 /**
@@ -98,6 +99,7 @@ const ENDPOINT_OVERRIDE_KEYS: readonly ChannelEndpointOverrideKey[] = [
 	"openai",
 	"responses",
 	"anthropic",
+	"gemini",
 ];
 
 /**
@@ -107,7 +109,7 @@ const ENDPOINT_OVERRIDE_KEYS: readonly ChannelEndpointOverrideKey[] = [
  * "no override" instead of throwing.
  *   - NULL / empty / non-string -> all empty strings
  *   - JSON.parse failure / top-level non-object -> all empty strings
- *   - key whitelist {openai, responses, anthropic}; blank / non-string
+ *   - key whitelist {openai, responses, anthropic, gemini}; blank / non-string
  *     values degrade to empty string (blank override = no override)
  *
  * Args:
@@ -123,6 +125,7 @@ export const parseEndpointOverrides = (channel: {
 		openai: "",
 		responses: "",
 		anthropic: "",
+		gemini: "",
 	};
 	if (
 		typeof channel.endpoint_overrides !== "string" ||

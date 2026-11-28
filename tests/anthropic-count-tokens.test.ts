@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import anthropicApp from "../apps/worker/src/routes/anthropic-proxy";
-import { resetChannelCooldownsForTest } from "../apps/worker/src/services/channel-cooldown";
+import {
+	recordChannelFailure,
+	resetChannelCooldownsForTest,
+} from "../apps/worker/src/services/channel-cooldown";
 import type { ChannelRecord } from "../apps/worker/src/services/channels";
+import { anthropicToGeminiRequest } from "../apps/worker/src/services/format-converter";
 
 function makeChannel(overrides: Partial<ChannelRecord> = {}): ChannelRecord {
 	return {
@@ -353,5 +357,328 @@ describe("POST /anthropic/v1/messages/count_tokens", () => {
 			unknown
 		>;
 		expect(upstreamBody.model).toBe("test-model");
+	});
+
+	// --- gemini target passthrough (task 11-06-gemini-outbound-format, design D9) ---
+	//
+	// The gemini pool is consulted ONLY when the anthropic-target pool is empty;
+	// one weighted pick, one `{base}/models/{model}:countTokens` probe. `{base}`
+	// already holds the version path, so the URL must never carry a second one.
+
+	const GEMINI_BASE = "https://generativelanguage.example/v1beta";
+
+	function geminiChannel(overrides: Partial<ChannelRecord> = {}): ChannelRecord {
+		return makeChannel({ base_url: GEMINI_BASE, api_format: "gemini", ...overrides });
+	}
+
+	/** An anthropic body with a system prompt and a tool — both count tokens. */
+	function richCountBody(model: string): string {
+		return JSON.stringify({
+			model,
+			system: "Be nice",
+			messages: [{ role: "user", content: "hi" }],
+			tools: [
+				{
+					name: "get_weather",
+					description: "Weather by city",
+					input_schema: { type: "object", properties: { city: { type: "string" } } },
+				},
+			],
+			max_tokens: 256,
+		});
+	}
+
+	it("gemini channel: one POST {base}/models/{model}:countTokens with x-goog-api-key; totalTokens → { input_tokens }; zero writes", async () => {
+		const fetchMock = vi.fn(async () => jsonResponse({ totalTokens: 321 }));
+		vi.stubGlobal("fetch", fetchMock);
+		const { env, runs } = makeEnv([geminiChannel()]);
+		const body = richCountBody("test-model");
+		const res = await postCountTokens(env, body);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ input_tokens: 321 });
+
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		const [target, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+		// {base} already holds the version path — never a second /v1beta
+		expect(target).toBe(`${GEMINI_BASE}/models/test-model:countTokens`);
+		expect(target.match(/v1beta/g)).toHaveLength(1);
+		const headers = init.headers as Headers;
+		expect(headers.get("x-goog-api-key")).toBe("sk-channel");
+		// gemini credential only: none of the anthropic headers
+		expect(headers.get("authorization")).toBeNull();
+		expect(headers.get("x-api-key")).toBeNull();
+		expect(headers.get("anthropic-version")).toBeNull();
+
+		// generateContentRequest form (systemInstruction and tools included —
+		// they consume input tokens), no generationConfig / toolConfig
+		const expected = anthropicToGeminiRequest(
+			JSON.parse(body) as Parameters<typeof anthropicToGeminiRequest>[0],
+		);
+		expect(JSON.parse(String(init.body))).toEqual({
+			generateContentRequest: {
+				model: "models/test-model",
+				contents: expected.contents,
+				systemInstruction: expected.systemInstruction,
+				tools: expected.tools,
+			},
+		});
+		// String form: an object receiver would make `not.toContain` vacuous
+		const sentBody = String(init.body);
+		expect(sentBody).not.toContain("generationConfig");
+		expect(sentBody).not.toContain("toolConfig");
+
+		// Zero-cost discipline: no usage INSERT, no quota/balance UPDATE
+		expect(runs).toEqual([]);
+	});
+
+	it("gemini channel, minimal body: generateContentRequest carries only model + contents", async () => {
+		const fetchMock = vi.fn(async () => jsonResponse({ totalTokens: 12 }));
+		vi.stubGlobal("fetch", fetchMock);
+		const { env } = makeEnv([geminiChannel()]);
+		const res = await postCountTokens(env, countTokensBody("test-model"));
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ input_tokens: 12 });
+		const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(JSON.parse(String(init.body))).toEqual({
+			generateContentRequest: {
+				model: "models/test-model",
+				contents: [{ role: "user", parts: [{ text: "hi" }] }],
+			},
+		});
+	});
+
+	it("gemini channel: custom / disguise headers from the header policy still apply", async () => {
+		const fetchMock = vi.fn(async () => jsonResponse({ totalTokens: 1 }));
+		vi.stubGlobal("fetch", fetchMock);
+		const { env } = makeEnv([
+			geminiChannel({
+				custom_headers_json: JSON.stringify({ "x-custom": "literal" }),
+				disguise_headers_json: JSON.stringify({ "x-disguise": "d1" }),
+			}),
+		]);
+		await postCountTokens(env, countTokensBody("test-model"));
+		const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+		const headers = init.headers as Headers;
+		expect(headers.get("x-custom")).toBe("literal");
+		expect(headers.get("x-disguise")).toBe("d1");
+		expect(headers.get("x-goog-api-key")).toBe("sk-channel");
+	});
+
+	it("gemini channel: per-channel alias → URL segment and generateContentRequest.model use the alias-resolved id", async () => {
+		const fetchMock = vi.fn(async () => jsonResponse({ totalTokens: 7 }));
+		vi.stubGlobal("fetch", fetchMock);
+		const { env } = makeEnv(
+			[
+				geminiChannel({
+					models_json: JSON.stringify([{ id: "real-upstream-model" }]),
+				}),
+			],
+			{
+				channelAliasHits: [
+					{ channel_id: "ch1", model_id: "real-upstream-model", alias_only: 0 },
+				],
+			},
+		);
+		const res = await postCountTokens(env, countTokensBody("friendly-name"));
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ input_tokens: 7 });
+		const [target, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(target).toBe(`${GEMINI_BASE}/models/real-upstream-model:countTokens`);
+		expect(
+			(JSON.parse(String(init.body)) as { generateContentRequest: { model: string } })
+				.generateContentRequest.model,
+		).toBe("models/real-upstream-model");
+	});
+
+	it("gemini channel: channel/model routing syntax → URL segment and generateContentRequest.model carry the stripped name", async () => {
+		const fetchMock = vi.fn(async () => jsonResponse({ totalTokens: 3 }));
+		vi.stubGlobal("fetch", fetchMock);
+		const { env } = makeEnv([geminiChannel()]);
+		const res = await postCountTokens(env, countTokensBody("test-channel/test-model"));
+		expect(res.status).toBe(200);
+		const [target, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(target).toBe(`${GEMINI_BASE}/models/test-model:countTokens`);
+		expect(
+			(JSON.parse(String(init.body)) as { generateContentRequest: { model: string } })
+				.generateContentRequest.model,
+		).toBe("models/test-model");
+	});
+
+	it("gemini channel: the model path segment is percent-encoded", async () => {
+		const fetchMock = vi.fn(async () => jsonResponse({ totalTokens: 3 }));
+		vi.stubGlobal("fetch", fetchMock);
+		const { env } = makeEnv([
+			geminiChannel({ models_json: JSON.stringify([{ id: "gemini/pro 2.5" }]) }),
+		]);
+		const res = await postCountTokens(env, countTokensBody("gemini/pro 2.5"));
+		expect(res.status).toBe(200);
+		const [target] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(target).toBe(`${GEMINI_BASE}/models/gemini%2Fpro%202.5:countTokens`);
+	});
+
+	it("gemini channel upstream non-2xx: degrades to the local estimate, exactly one attempt, still 200", async () => {
+		const fetchMock = vi.fn(async () => new Response("boom", { status: 500 }));
+		vi.stubGlobal("fetch", fetchMock);
+		const { env, runs } = makeEnv([geminiChannel()]);
+		const body = richCountBody("test-model");
+		const res = await postCountTokens(env, body);
+		expect(res.status).toBe(200);
+		const parsed = (await res.json()) as { input_tokens: number };
+		expect(parsed.input_tokens).toBe(Math.max(1, Math.ceil(body.length / 4)));
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(runs).toEqual([]);
+	});
+
+	it("gemini channel upstream network error: degrades to the local estimate, still 200", async () => {
+		const fetchMock = vi.fn(async () => {
+			throw new Error("network down");
+		});
+		vi.stubGlobal("fetch", fetchMock);
+		const { env, runs } = makeEnv([geminiChannel()]);
+		const body = countTokensBody("test-model");
+		const res = await postCountTokens(env, body);
+		expect(res.status).toBe(200);
+		const parsed = (await res.json()) as { input_tokens: number };
+		expect(parsed.input_tokens).toBe(Math.max(1, Math.ceil(body.length / 4)));
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(runs).toEqual([]);
+	});
+
+	it("gemini channel malformed 2xx body (non-JSON / missing / non-numeric totalTokens): local estimate, one attempt", async () => {
+		for (const upstream of [
+			new Response("not json", { status: 200 }),
+			jsonResponse({}),
+			jsonResponse({ totalTokens: "321" }),
+			jsonResponse({ totalTokens: null }),
+		]) {
+			resetChannelCooldownsForTest();
+			const fetchMock = vi.fn(async () => upstream.clone());
+			vi.stubGlobal("fetch", fetchMock);
+			const { env, runs } = makeEnv([geminiChannel()]);
+			const body = countTokensBody("test-model");
+			const res = await postCountTokens(env, body);
+			expect(res.status).toBe(200);
+			const parsed = (await res.json()) as { input_tokens: number };
+			expect(parsed.input_tokens).toBe(Math.max(1, Math.ceil(body.length / 4)));
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			expect(runs).toEqual([]);
+		}
+	});
+
+	// The endpoint's contract is "always 200": before the gemini branch a
+	// non-anthropic target never converted the body, so no body could fail it.
+	// A structurally malformed body (valid JSON, not an anthropic request)
+	// makes anthropicToGeminiRequest throw — that must degrade to the local
+	// estimate, not escape the route as a 500.
+	it("gemini channel: a structurally malformed inbound body degrades to the local estimate — no upstream call, still 200", async () => {
+		const malformed = [
+			'{"model":"test-model","messages":[null]}',
+			'{"model":"test-model","messages":[{"role":"user","content":5}]}',
+			'{"model":"test-model","messages":"x"}',
+			'{"model":"test-model","messages":[{"role":"user","content":"hi"}],"tools":"x"}',
+			'{"model":"test-model","messages":[{"role":"user","content":"hi"}],"tools":[null]}',
+			'{"model":"test-model","system":5,"messages":[{"role":"user","content":"hi"}]}',
+		];
+		for (const body of malformed) {
+			const fetchMock = vi.fn();
+			vi.stubGlobal("fetch", fetchMock);
+			const { env, runs } = makeEnv([geminiChannel()]);
+			const res = await postCountTokens(env, body);
+			expect(res.status).toBe(200);
+			const parsed = (await res.json()) as { input_tokens: number };
+			expect(parsed.input_tokens).toBe(Math.max(1, Math.ceil(body.length / 4)));
+			expect(fetchMock).not.toHaveBeenCalled();
+			expect(runs).toEqual([]);
+		}
+	});
+
+	it("gemini channel upstream 401/403 (bad key): local estimate — never retried, never failed over", async () => {
+		for (const status of [401, 403, 404]) {
+			const fetchMock = vi.fn(
+				async () => new Response(JSON.stringify({ error: { code: status } }), { status }),
+			);
+			vi.stubGlobal("fetch", fetchMock);
+			const { env } = makeEnv([geminiChannel(), geminiChannel({ id: "ch2" })]);
+			const res = await postCountTokens(env, countTokensBody("test-model"));
+			expect(res.status).toBe(200);
+			expect((await res.json() as { input_tokens: number }).input_tokens).toBeGreaterThan(0);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		}
+	});
+
+	it("mixed pool (anthropic + gemini): the anthropic-target channel still wins — gemini is never probed", async () => {
+		const fetchMock = vi.fn(async () => jsonResponse({ input_tokens: 9 }));
+		vi.stubGlobal("fetch", fetchMock);
+		const { env } = makeEnv([
+			geminiChannel({ id: "ch-gemini", name: "gemini-channel" }),
+			makeChannel({
+				id: "ch-anthropic",
+				name: "anthropic-channel",
+				base_url: "https://anthropic-upstream.example",
+				api_format: "anthropic",
+			}),
+		]);
+		const res = await postCountTokens(env, countTokensBody("test-model"));
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ input_tokens: 9 });
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		const [target] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(target).toBe(
+			"https://anthropic-upstream.example/v1/messages/count_tokens",
+		);
+	});
+
+	it("mixed pool (openai + gemini): only the gemini-target channel is probed", async () => {
+		const fetchMock = vi.fn(async () => jsonResponse({ totalTokens: 9 }));
+		vi.stubGlobal("fetch", fetchMock);
+		const { env } = makeEnv([
+			makeChannel({ id: "ch-openai", name: "openai-channel" }),
+			geminiChannel({ id: "ch-gemini", name: "gemini-channel" }),
+		]);
+		const res = await postCountTokens(env, countTokensBody("test-model"));
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ input_tokens: 9 });
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		const [target] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(target).toBe(`${GEMINI_BASE}/models/test-model:countTokens`);
+	});
+
+	it("gemini pool honors the cooling filter: a cooling gemini channel is skipped in favor of a fresh one", async () => {
+		const fetchMock = vi.fn(async () => jsonResponse({ totalTokens: 9 }));
+		vi.stubGlobal("fetch", fetchMock);
+		const { env } = makeEnv([
+			geminiChannel({
+				id: "ch-cooling",
+				name: "cooling",
+				base_url: "https://cooling.example/v1beta",
+			}),
+			geminiChannel({
+				id: "ch-fresh",
+				name: "fresh",
+				base_url: "https://fresh.example/v1beta",
+			}),
+		]);
+		// three consecutive failures put ch-cooling into its 60s cooldown window
+		recordChannelFailure("ch-cooling");
+		recordChannelFailure("ch-cooling");
+		recordChannelFailure("ch-cooling");
+		const res = await postCountTokens(env, countTokensBody("test-model"));
+		expect(res.status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		const [target] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(target).toBe("https://fresh.example/v1beta/models/test-model:countTokens");
+	});
+
+	it("gemini pool is fail-open: when every gemini channel is cooling the probe still goes out", async () => {
+		const fetchMock = vi.fn(async () => jsonResponse({ totalTokens: 9 }));
+		vi.stubGlobal("fetch", fetchMock);
+		const { env } = makeEnv([geminiChannel()]);
+		recordChannelFailure("ch1");
+		recordChannelFailure("ch1");
+		recordChannelFailure("ch1");
+		const res = await postCountTokens(env, countTokensBody("test-model"));
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ input_tokens: 9 });
+		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 });

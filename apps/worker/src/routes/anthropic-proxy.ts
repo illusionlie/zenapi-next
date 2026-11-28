@@ -23,9 +23,12 @@ import {
 	isStreamForcingPreset,
 } from "../services/client-presets";
 import {
+	anthropicToGeminiRequest,
 	anthropicToOpenaiRequest,
+	createGeminiToOpenaiStreamTransform,
 	createOpenaiToAnthropicStreamTransform,
 	createResponsesToChatStreamTransform,
+	geminiToAnthropicResponse,
 	openaiToAnthropicResponse,
 	openaiToResponsesRequest,
 	responsesToAnthropicResponse,
@@ -53,6 +56,7 @@ import { aggregateUpstreamStream } from "../services/stream-aggregate";
 import { recordUsage } from "../services/usage";
 import {
 	injectSystemPromptAnthropic,
+	injectSystemPromptGemini,
 	injectSystemPromptOpenAI,
 	injectSystemPromptResponses,
 } from "../utils/client-disguise";
@@ -63,6 +67,7 @@ import { isModelAllowedByAll } from "../utils/model-allowlist";
 import { runPostResponse } from "../utils/post-response";
 import {
 	applyHeaderPolicy,
+	type ProxyHeaderPolicy,
 	parseHeaderPolicyFromRaw,
 } from "../utils/proxy-headers";
 import { isRetryableStatus, sleep } from "../utils/retry";
@@ -701,6 +706,119 @@ anthropicProxy.post("/messages", tokenAuth, async (c) => {
 							}
 							break;
 						}
+					} else if (apiFormat === "gemini") {
+						// Gemini target (task 11-06-gemini-outbound-format, design D3 /
+						// D13): convert Anthropic → chat → Gemini. The model is a URL
+						// path segment (never a body / query field):
+						// channelModelName is the alias-resolved upstream model name
+						// this attempt uses — the same value selectedModelName takes
+						// below. base_url keeps its version path (e.g. /v1beta).
+						const baseUrl = resolveEndpointBaseUrl(channel, "gemini");
+						const model = encodeURIComponent(String(channelModelName ?? ""));
+						// `alt=sse` ONLY on the streaming URL: the stream intent is
+						// expressed by the endpoint, never by a body field.
+						const target = cfSafeUrl(
+							isStream
+								? `${baseUrl}/models/${model}:streamGenerateContent?alt=sse`
+								: `${baseUrl}/models/${model}:generateContent`,
+						);
+						const headers = new Headers();
+						headers.set("x-goog-api-key", String(apiKey));
+						headers.set("content-type", "application/json");
+						// The request body is built from the RAW anthropic body —
+						// never channelOpenaiBody: the thought-signature carrier lives
+						// only in the raw `thinking` blocks, and
+						// anthropicToGeminiRequest threads it between the two hops.
+						// The converted body is fresh per attempt, so the disguise
+						// injection below can mutate it safely.
+						const geminiBody = parsedBody
+							? anthropicToGeminiRequest(parsedBody)
+							: {};
+						// 服务端客户端预设：每尝试求值一次；parsedBody 传 anthropic
+						// 入站体——与 anthropic / custom 分支同源（身份 ID 从同一对话
+						// 信号派生）。gemini 目标仅头生效（design D10）：引擎返回
+						// noop transformBody 与 forceUpstreamStream: false，此处不设
+						// transform 调用点——chat 形状的工具注入与 stream:true 改写
+						// 落不到 gemini 形状的 body 上。
+						const preset = applyClientPreset(channel.disguise_preset ?? null, {
+							targetFormat: "gemini",
+							parsedBody,
+							isStream,
+						});
+						applyHeaderPolicy(
+							headers,
+							headerPolicy,
+							channel.custom_headers_json,
+							channel.disguise_headers_json,
+							preset?.headers,
+						);
+						// Disguise prompt (#7 gemini 同款：注入 systemInstruction)
+						if (disguisePrompt && parsedBody) {
+							injectSystemPromptGemini(geminiBody, disguisePrompt);
+						}
+
+						response = await fetch(target, {
+							method: "POST",
+							headers,
+							body: JSON.stringify(geminiBody),
+						});
+						attemptResponse = response;
+						channelLastResponse = response;
+						channelLastAttemptThrew = false;
+
+						if (response.ok) {
+							// Key success (R1): clear this key's cooldown window and
+							// remember it as the serving key for the usage row.
+							recordKeySuccess(channel.id, apiKey);
+							servedKeyFp = lastAttemptKeyFp;
+							selectedChannel = channel;
+							selectedModelName = channelModelName;
+							// Convert the Gemini response back to Anthropic. Streaming
+							// pipes gemini→chat→anthropic in series (the intermediate
+							// chat stream never hits the wire); the first hop opts in
+							// to emitThoughtSignatures so the upstream thoughtSignature
+							// reaches the client as the carrier thinking block (design
+							// D13). No aggregation branch (design D10): the preset never
+							// forces the upstream stream for a gemini target, so a
+							// non-stream client always gets the JSON endpoint.
+							// `carryCachedTokens` (design D11): the gemini usage
+							// carries cache reads; the option makes the second hop
+							// report them Anthropic-style so the billing seam (which
+							// reads THIS stream) applies the cache discount.
+							if (isStream && response.body) {
+								const transformed = response.body
+									.pipeThrough(
+										createGeminiToOpenaiStreamTransform({
+											emitThoughtSignatures: true,
+										}),
+									)
+									.pipeThrough(
+										createOpenaiToAnthropicStreamTransform(
+											effectiveModel ?? "",
+											{ carryCachedTokens: true },
+										),
+									);
+								lastResponse = new Response(transformed, {
+									status: 200,
+									headers: {
+										"content-type": "text/event-stream",
+										"cache-control": "no-cache",
+										connection: "keep-alive",
+									},
+								});
+							} else {
+								const geminiData = (await response.json()) as Record<
+									string,
+									unknown
+								>;
+								const anthropicData = geminiToAnthropicResponse(geminiData);
+								lastResponse = new Response(JSON.stringify(anthropicData), {
+									status: 200,
+									headers: { "content-type": "application/json" },
+								});
+							}
+							break;
+						}
 					} else {
 						// custom: forward as-is
 						const target = cfSafeUrl(channel.base_url);
@@ -977,6 +1095,105 @@ anthropicProxy.post("/messages", tokenAuth, async (c) => {
 });
 
 /**
+ * Gemini-target token count (task 11-06-gemini-outbound-format, design D9):
+ * one `POST {base}/models/{model}:countTokens` to the picked channel, mapped
+ * to the anthropic `{ input_tokens }` shape.
+ *
+ * - `{base}` is resolveEndpointBaseUrl(channel, "gemini") — it already holds
+ *   the version path (e.g. /v1beta); no `/v1beta` is ever appended here;
+ * - credential is `x-goog-api-key` only (the key picked by the caller the same
+ *   way the anthropic path picks it), then the header policy applies;
+ * - body is the `generateContentRequest` form — the official top-level
+ *   `contents` form has no systemInstruction slot, and system prompts and tool
+ *   declarations do consume input tokens: `{ generateContentRequest: { model:
+ *   "models/{model}", contents, systemInstruction?, tools? } }`, taken from
+ *   anthropicToGeminiRequest of the inbound body with the upstream model.
+ *   generationConfig / toolConfig are left out — they do not change a count;
+ * - 2xx with a finite `totalTokens` → 200 `{ input_tokens: totalTokens }`;
+ *   anything else (an inbound body the conversion rejects, network error,
+ *   non-2xx, malformed body) falls back to the caller's local estimate. No
+ *   retries, no channel failover, no usage_logs write, no quota / cooldown
+ *   accounting.
+ */
+async function countTokensViaGemini(params: {
+	channel: ChannelRecord;
+	upstreamModel: string;
+	parsedBody: Record<string, unknown> | null;
+	requestText: string;
+	policy: ProxyHeaderPolicy;
+}): Promise<Response> {
+	const { channel, upstreamModel, parsedBody, requestText, policy } = params;
+	// Without a parseable anthropic body there is nothing to convert — the
+	// anthropic path would forward the raw text, which gemini cannot read.
+	if (!parsedBody) {
+		return estimateCountTokensResponse(parsedBody, requestText);
+	}
+	const baseUrl = resolveEndpointBaseUrl(channel, "gemini");
+	const target = cfSafeUrl(
+		`${baseUrl}/models/${encodeURIComponent(upstreamModel)}:countTokens`,
+	);
+	const headers = new Headers();
+	const apiKey = shuffleArray(parseApiKeys(channel.api_key))[0] ?? "";
+	headers.set("x-goog-api-key", String(apiKey));
+	headers.set("content-type", "application/json");
+	applyHeaderPolicy(
+		headers,
+		policy,
+		channel.custom_headers_json,
+		channel.disguise_headers_json,
+	);
+
+	// A structurally malformed inbound body (valid JSON, but not an anthropic
+	// request) makes the conversion throw. count_tokens is always 200: that
+	// degrades to the local estimate like every other failure, instead of
+	// escaping the route as a 500.
+	let generated: Record<string, unknown>;
+	try {
+		generated = anthropicToGeminiRequest({
+			...parsedBody,
+			model: upstreamModel,
+		});
+	} catch {
+		return estimateCountTokensResponse(parsedBody, requestText);
+	}
+	const generateContentRequest: Record<string, unknown> = {
+		model: `models/${upstreamModel}`,
+		contents: generated.contents ?? [],
+	};
+	if (generated.systemInstruction !== undefined) {
+		generateContentRequest.systemInstruction = generated.systemInstruction;
+	}
+	if (generated.tools !== undefined) {
+		generateContentRequest.tools = generated.tools;
+	}
+
+	try {
+		const response = await fetch(target, {
+			method: "POST",
+			headers,
+			body: JSON.stringify({ generateContentRequest }),
+		});
+		if (response.ok) {
+			const data = (await response.json().catch(() => null)) as Record<
+				string,
+				unknown
+			> | null;
+			const totalTokens = data?.totalTokens;
+			if (typeof totalTokens === "number" && Number.isFinite(totalTokens)) {
+				return new Response(JSON.stringify({ input_tokens: totalTokens }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
+			}
+		}
+	} catch {
+		// Network error — degrade to the local estimate below.
+	}
+	// Upstream non-2xx, network error or malformed body: no retry, no failover.
+	return estimateCountTokensResponse(parsedBody, requestText);
+}
+
+/**
  * POST /messages/count_tokens — Anthropic token counting endpoint (Claude Code
  * calls this frequently for context management; previously a 404).
  *
@@ -988,8 +1205,13 @@ anthropicProxy.post("/messages", tokenAuth, async (c) => {
  *   `{resolveEndpointBaseUrl(channel,"anthropic")}/v1/messages/count_tokens`,
  *   response passed through untouched. No retries and no channel failover —
  *   on any failure (network error / non-2xx) degrade to the local estimate.
- * - Non-anthropic targets (openai/responses/custom): no upstream request at
- *   all, local coarse estimate (estimateCountTokensResponse).
+ * - gemini-target channel (task 11-06, design D9): only when the
+ *   anthropic-target pool is empty — same pool building (routed → gemini
+ *   targets → cooling filter), one weighted pick, one
+ *   `{base}/models/{model}:countTokens` probe via countTokensViaGemini; any
+ *   failure degrades to the local estimate.
+ * - Other targets (openai/responses/custom): no upstream request at all,
+ *   local coarse estimate (estimateCountTokensResponse).
  * - Zero-cost discipline (R5): no usage_logs writes, no quota/balance
  *   mutation, no cooldown accounting — tokenAuth's existing precheck is the
  *   only billing-adjacent gate.
@@ -1054,6 +1276,42 @@ anthropicProxy.post("/messages/count_tokens", tokenAuth, async (c) => {
 	const anthropicTargets = routed.filter(
 		(ch) => (ch.api_format ?? "openai") === "anthropic",
 	);
+	if (anthropicTargets.length === 0) {
+		// No anthropic target: try the gemini-target pool the same way (design
+		// D9) — routed → gemini targets → cooling filter (same fail-open). An
+		// empty pool falls through to the local estimate below, so a deployment
+		// without gemini channels keeps its exact former behavior.
+		const geminiTargets = routed.filter(
+			(ch) => (ch.api_format ?? "openai") === "gemini",
+		);
+		const geminiNonCoolingIds = new Set(
+			filterCoolingChannels(geminiTargets.map((ch) => ch.id)),
+		);
+		const geminiPool = geminiTargets.filter((ch) =>
+			geminiNonCoolingIds.has(ch.id),
+		);
+		if (geminiPool.length > 0) {
+			// Light query: one weighted pick, one attempt — no retry rounds (R5).
+			const channel = createWeightedOrder(geminiPool)[0];
+			const aliasHit = hotState.channelAliasHitMap.get(channel.id);
+			// Upstream model: the same rewrite chain the anthropic path applies
+			// to bodyToSend's model — `channel/model` routing syntax first, then
+			// the picked channel's per-channel alias hit.
+			let upstreamModel = model ?? "";
+			if (targetChannel && parsedBody && actualModel !== null) {
+				upstreamModel = actualModel;
+			} else if (!targetChannel && parsedBody && aliasHit) {
+				upstreamModel = aliasHit.model_id;
+			}
+			return countTokensViaGemini({
+				channel,
+				upstreamModel,
+				parsedBody,
+				requestText,
+				policy: parseHeaderPolicyFromRaw(hotState.proxySettings),
+			});
+		}
+	}
 	const nonCoolingIds = new Set(
 		filterCoolingChannels(anthropicTargets.map((ch) => ch.id)),
 	);

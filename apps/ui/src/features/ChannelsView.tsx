@@ -274,6 +274,7 @@ const baseUrlPlaceholders: Record<ChannelApiFormat, string> = {
 	anthropic: "https://api.anthropic.com/anthropic",
 	custom: "https://example.com/v1/chat/completions",
 	responses: "https://api.openai.com/v1",
+	gemini: "https://generativelanguage.googleapis.com/v1beta",
 };
 
 /** 端点覆盖输入框 placeholder：留空时的 Base URL 推导形态（引导填写语义） */
@@ -282,6 +283,7 @@ const endpointOverridePlaceholders: Record<ChannelEndpointOverrideKey, string> =
 		openai: "留空则按 Base URL 推导（…/chat/completions）",
 		responses: "留空则按 Base URL 推导（…/responses）",
 		anthropic: "留空则按 Base URL 推导（…/v1/messages，勿含 /v1）",
+		gemini: "留空则按 Base URL 推导（…/models/{model}:generateContent）",
 	};
 
 /**
@@ -403,14 +405,20 @@ export const ChannelsView = ({
 	const hasCustom = selectedFormats.includes("custom");
 	const isPureAnthropic =
 		selectedFormats.length === 1 && selectedFormats[0] === "anthropic";
+	const isPureGemini =
+		selectedFormats.length === 1 && selectedFormats[0] === "gemini";
 	// base_url 存储约定：保留版本路径（如 /v1）；anthropic 端点在请求时自动
 	// 规范化，多格式含 anthropic 也沿用通用 openai 形态提示，仅纯 anthropic
-	// 渠道（存储经 normalizeBaseUrl）提示 anthropic 形态
+	// 渠道（存储经 normalizeBaseUrl）提示 anthropic 形态；gemini 同属保留版本
+	// 路径的 openai 类（如 /v1beta，请求时拼 models/{model}:generateContent），
+	// 仅纯 gemini 渠道提示 gemini 官方形态，多格式含 gemini 仍沿用 openai 形态
 	const baseUrlPlaceholder = hasCustom
 		? baseUrlPlaceholders.custom
 		: isPureAnthropic
 			? baseUrlPlaceholders.anthropic
-			: baseUrlPlaceholders.openai;
+			: isPureGemini
+				? baseUrlPlaceholders.gemini
+				: baseUrlPlaceholders.openai;
 	const toggleApiFormat = useCallback(
 		(format: ChannelApiFormat) => {
 			const current = channelForm.api_formats;
