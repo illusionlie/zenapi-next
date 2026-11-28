@@ -50,6 +50,12 @@ cache_rate = SUM(cached_input_tokens) / SUM(CASE WHEN cached_input_tokens IS NOT
 
 base ≤ 0 → `null`（`computeCacheRate`，dashboard.ts 与 user-api.ts 共用同语义实现）。无数据行不进分母；响应字段 `cached_tokens` / `cache_creation_tokens` / `cache_rate`（snake_case 直通到 `core/types.ts`）。
 
+### 3.5 gemini 目标的 usage 映射（2026-11-27 增补，任务 11-06-gemini-outbound-format）
+
+gemini 上游的 `usageMetadata` 由转换器先落成 OpenAI 形状再进 `normalizeUsage`，本文件各规则零改动：`prompt_tokens = promptTokenCount + toolUsePromptTokenCount`、`completion_tokens = candidatesTokenCount + thoughtsTokenCount`、`total_tokens = totalTokenCount`（上游原值——**含 toolUse 项、≠ prompt + completion**，对账勿做加和校验；**anthropic 入站路由例外**：Anthropic usage 形状没有 total 计数器，该路由落库的 `total_tokens` 由 `normalizeUsage` 以 prompt + completion 推得——路由既有行为，非本任务引入，chat / responses 入站路由仍取上游原值）、`prompt_tokens_details.cached_tokens = cachedContentTokenCount`（纯缓存读，命中 §3.1 首级）、`completion_tokens_details.reasoning_tokens = thoughtsTokenCount`；`cache_creation` 恒 NULL（Gemini 无缓存写计数器，§3.1「缓存写入仅 Anthropic 语义」不变）。流式 usage 同时挂在终止 chunk 与其后的 `choices: []` 尾帧——两处是同一份对象，§3.3 的 raw 层逐字段合并是覆盖而非累加，不重复计。
+
+**chat→anthropic「不拆缓存」规则的唯一例外**：[format-conversion](./format-conversion.md) §3.2 的「反向无法精确拆分，不做」对 gemini→anthropic 斜边不成立（只有缓存读、读数精确），故仅该斜边按 Anthropic 语义拆分——非流在 `geminiToAnthropicResponse` 内重写 `usage`，流式经 `createOpenaiToAnthropicStreamTransform` 的 opt-in 选项 `carryCachedTokens`（**默认关**，仅 anthropic-proxy 的 gemini 分支开启；`input_tokens = prompt − cached`、`cache_read_input_tokens = cached`）。落库时 §3.2 的折算链把它折回总量 prompt 并取到缓存读，缓存折价（§11）照常生效。枢纽方向（anthropic 客户端 × openai 目标）不动。契约与锚点见 [gemini-format.md](./gemini-format.md) §3.9。
+
 ## 4. Validation & Error Matrix
 
 | 条件 | 行为 |

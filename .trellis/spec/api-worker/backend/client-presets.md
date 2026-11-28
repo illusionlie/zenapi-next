@@ -127,6 +127,18 @@ export async function aggregateUpstreamStream(
   全局两步。
 - `stream_options.include_usage` 预注入条件扩为 `isStream || 候选池含强制流式预设渠道`
   （`isStreamForcingPreset`，custom 目标排除）——上游真流式才有 usage 尾 chunk 可解析。
+- **gemini 目标 = 仅头生效（引擎层 fail-safe，2026-11-27 增，任务 11-06 design D10）**：
+  `applyClientPreset` 对 `targetFormat === "gemini"` 走与 custom 同款的分支——
+  `forceUpstreamStream: false` + noop `transformBody`，UA 取 chat 段（与 custom 同值）；
+  永不强制上游流式、不注入工具、不进聚合器，预设指纹头照常生效。**守卫放引擎层而不是
+  调用点**：引擎原本只对 `custom` 短路，其余格式一律进 chat 分支——`forceUpstreamStream =
+  !isStream` 对非流客户端恒真、`ensureToolConformance` 会往 gemini 形状的 body 里注入 chat
+  形状的工具定义，而 `protocolForTargetFormat` 缺省兜底 chat 会把 gemini SSE 解析成垃圾；
+  放调用点就得指望每个调用点都记得排除。调用点另有四处 `isStreamForcingPreset` 判定并列排除
+  gemini，属对称防御（引擎守卫下不排除也安全，为的是聚合器将来加分支时不出错）：`proxy.ts`
+  两处（`stream_options` 预注入候选池 + 聚合 gate）、`playground.ts`、`channels.ts` test-model。
+  锚点：`tests/proxy-preset-wiring.test.ts` › `design D10 — playground / test-model: a gemini
+  target with a forcing preset is never aggregated`。契约见 [gemini-format.md](./gemini-format.md)。
 
 ### 4. Validation & Error Matrix
 

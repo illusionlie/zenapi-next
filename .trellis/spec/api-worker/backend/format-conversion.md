@@ -64,6 +64,14 @@ Anthropic `input_tokens` **不含**缓存 token（`total_input = input + cache_r
 - **有损声明（均继承自既有腿，非组合新增）**：thinking 签名 / redacted_thinking 不跨协议回传；responses stateful 字段（store / previous_response_id / conversation / background）丢弃；chat→anthropic 方向无法从 chat 总量反拆 cache_read/creation。
 - **测试锚**：`tests/proxy-pivot.test.ts`（两方向 × 非流式/流式 × usage 接缝 prompt>0 × 工具往返 × error 终止形态 × AC4 单跳优先于 pivot）；路由矩阵 2 格翻转锚 `tests/channel-routing.test.ts`。
 
+### 3.8 gemini 辐条 + chat→anthropic 流式 transform 的两项默认关增量（2026-11-27 增，任务 11-06-gemini-outbound-format）
+
+gemini 是枢纽的第 4 条辐条（**恒为目标格式**，入站无新增）：单跳 `openaiToGeminiRequest` / `geminiToOpenaiResponse` / `createGeminiToOpenaiStreamTransform`，responses / anthropic 斜边照 §3.7 同款纯组合 + 接线点双 transform 串联。完整契约见 [gemini-format.md](./gemini-format.md)，本节只记与本文件既有不变量相交的三点：
+
+- **`createOpenaiToAnthropicStreamTransform(model: string, opts: { carryCachedTokens?: boolean } = {})` 的两项增量，均「默认关 / 字段缺席 → 输出字节一致」**（既有全量测试 + `tests/gemini-thought-signature.test.ts` 的显式字节基线锁定 `thought_signature` 一项、`tests/format-converter-gemini-response.test.ts` 锁定 `carryCachedTokens` 的 opt-in 字节；§3.5 的 `message_stop` 恰一不变量不受影响）：① **`thought_signature` 载体块**——不是选项，是 chunk 顶层新字段，仅 `createGeminiToOpenaiStreamTransform({ emitThoughtSignatures: true })` 产出：chunk 带合法 `thought_signature`（`{ slot: "fc", id, value }` / `{ slot: "fin", value }`）→ 收集 token，有待发 token 时在终止事件前补发**恰一个** thinking 块（恒为最后一个 content block、恒先于 `message_stop`，事件序列见 gemini-format.md §3.8）；无该字段的流逐字节等于扩展前。② **`opts.carryCachedTokens`**——§3.2「反向（openai→anthropic）无法精确拆分，不做」的**唯一例外**（gemini 只有缓存读、读数精确）：开启后带 `prompt_tokens_details.cached_tokens` 的 usage 在 `message_start` 与终止 `message_delta` 两处按 Anthropic 语义写出（`input_tokens = prompt − cached`、`cache_read_input_tokens = cached`）；**仅 gemini 斜边（anthropic-proxy 的 gemini 分支）开启**，枢纽方向与其余调用方字节不变。给新路径开启任一项之前，先确认不改既有路径的字节。
+- **gemini 流的 usage 位置 = 终止 chunk + 恰一个 `choices: []` 尾帧**。§3.1「usage 在终止 chunk、完整三值」不变量成立（终止 chunk 带完整 usage），尾帧是 OpenAI `include_usage` 标准形状的加法。usage 只放尾帧时，本文件 §3.7 所述「`createOpenaiToAnthropicStreamTransform` 只在带 `finish_reason` 的 chunk 上读 usage」会让 anthropic 入站斜边的流式请求**计费记零**；尾帧照发保 OpenAI 形状，`parseUsageFromSse` 逐字段合并（非累加）不重复计。流内 error 的终止 chunk 不带 usage（同 §3.5 惯例）；无 finishReason 帧的截断流保持未终止——`flush()` 不补发 finish chunk / `[DONE]`。
+- **有损声明（继承自枢纽，非组合新增）**：chat 形状的 `finish_message` 扩展字段（非 STOP / MAX_TOKENS 的原始 finishReason）两跳后丢失；thought 文本与 `thoughtSignature` 不进 responses 腿。
+
 ## 4. Validation & Error Matrix
 
 | 条件 | 行为 |

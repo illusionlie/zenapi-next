@@ -58,6 +58,8 @@ export function resolveEndpointBaseUrl(
 
 > **2026-10-19 P1 起**：代理热路径的活跃渠道列表经 `getActiveChannelsCached`（`services/channels.ts`）10s TTL 缓存供给；缓存行**只读共享**，消费方（`createWeightedOrder` / `resolveChannelRoute` / routing）不得变异（现状均为副本/浅拷贝/只读访问）。管理台渠道 CRUD 的生效陈旧窗口 ≤10s（AGENTS §8）。资格判定与 selectTargetFormat 契约不受缓存影响——缓存的只是「从哪读行」，不是「怎么判格式」。
 
+> **2026-11-27 起（任务 11-06-gemini-outbound-format）**：`api_formats` 新增第 5 种取值 `gemini`。上表三条对话域偏好序在 anthropic 之后、custom 之前插入 `gemini`——chat `openai > responses > anthropic > gemini > custom`（gemini 为单跳）、responses / anthropic `… > anthropic > gemini > custom`（gemini 经 chat 枢纽两跳 pivot）；passthrough 维持 `openai > responses > custom`（gemini 同 anthropic 排除——无透传边）。`selectTargetFormat` / `inboundProtocolForPath` 本体零改动，只扩 `FORMAT_PREFERENCE`。端点解析侧：`resolveEndpointBaseUrl` 与 `normalizeEndpointOverrides` 对 gemini 取 **openai 类**规则（去尾斜杠、保留版本路径如 `/v1beta`，覆盖值同理），`ENDPOINT_OVERRIDE_KEYS` 白名单与规范序 `CANONICAL_ORDER` 均为 `anthropic` 之后插入 `gemini`（§2 签名注释里的键集自此含 `gemini`，`EndpointOverrideKey` 派生类型自动跟随）。URL / 鉴权头、探测分支与回滚形状的契约见 [gemini-format.md](./gemini-format.md)。
+
 ### 3.2 双写与读侧兜底
 
 - 写：repo 层 `toApiFormatColumns` 同时产 `api_formats`（全量 JSON）与 `api_format`（规范序首元素）；**调用方只传 `api_formats`，禁止手工同步镜像**。
