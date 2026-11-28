@@ -875,3 +875,48 @@ UsageView 行展开详情面板：错误详情(JSON 提取+原始报文)/缓存 
 ### Status
 
 [OK] **Completed**
+
+
+## Session 27: Gemini 原生出站渠道格式（任务 11-06-gemini-outbound-format）
+
+**Date**: 2026-11-28
+**Task**: Gemini 原生出站渠道格式（任务 11-06-gemini-outbound-format）
+**Branch**: `main`
+
+### Summary
+
+渠道可声明 gemini 作为出站目标格式：chat 入站单跳、responses / anthropic 入站经 chat 枢纽两跳。评审门查出原设计押在已被官方弃用的 thinkingBudget 上、且缺思考签名透传（缺签名在 Gemini 3/4 是硬 400，工具循环第二步必挂）；经官方文档逐字核验后由用户拍板五项决策再实施。
+
+### Main Changes
+
+- 转换器：format-converter.ts 新增 Gemini 出站节（请求 / 响应 / 流式 + 4 个斜边组合）与 gemini-thought-signature.ts（签名载体 codec、采集、占位兜底）
+- reasoning_effort → thinkingLevel 直映不钳制；thinkingConfig 仅在映射出档位时下发；Gemini 2.5 及更早带档位即 400（用户知情接受）
+- 思考签名：anthropic 入站经 thinking.signature 载体透传（按 tool_call id 对应），全入站用官方占位值 skip_thought_signature_validator 兜底；无载体不回写 functionCall.id
+- finish_reason：STOP 且有 functionCall → tool_calls（否则流式 anthropic 客户端拿到 end_turn 不执行工具）；流式 usage 同时挂终止 chunk 与尾帧
+- 路由接线、count_tokens gemini 池、探测分支；预设引擎对 gemini 目标仅头生效（引擎层 fail-safe，D10）
+- anthropic 入站斜边按 Anthropic 语义拆分缓存读（carryCachedTokens 默认关），修复该路径不折价
+- 全范围检查修复：schema 深度上限 64 层、count_tokens 畸形 body 回落粗估、剥离客户端可伪造的 thought_signature
+- spec：gemini-format.md（七节 code-spec + DD-1–13）+ 四份规范交叉引用 + guides 检查清单；AGENTS.md 同步
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `8a09518` | (see git log) |
+| `358444d` | (see git log) |
+| `fbfb5cd` | (see git log) |
+
+### Testing
+
+- [OK] 58 个测试文件 / 1351 个用例全绿（基线 981），gemini 五个测试文件连跑 3 次稳定；typecheck 0、biome 0 error
+- [OK] trellis-check 全范围检查：约 7300 例模糊探针 0 失败；收尾批次做了变异验证（去掉修复恰好只让新锚点变红）
+- [OK] 未对真实 Gemini 上游实测（全程无可用 key）
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 上线后用真实 gemini 渠道冒烟：Claude Code 工具回环的签名闭环、thinkingLevel 枚举大小写是否被接受、实际的 400 面
+- 候选后续：B 档 gemini 入站；anthropic 入站 thinking 配置映射到档位；chat→anthropic 枢纽的缓存拆分（会改既有计费，属产品决策）

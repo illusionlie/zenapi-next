@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 26
-- **Last Active**: 2026-11-06
+- **Total Sessions**: 27
+- **Last Active**: 2026-11-28
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~877 | Active |
+| `journal-1.md` | ~922 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 27 | 2026-11-28 | Gemini 原生出站渠道格式（任务 11-06-gemini-outbound-format） | `8a09518`, `358444d`, `fbfb5cd` | `main` |
 | 26 | 2026-11-06 | 品牌图标「禅门」全站落地 | `a5c659d` | `main` |
 | 25 | 2026-11-06 | stats_retention_days：rollup 统计保留期可配置 | `de7d97b`, `f98dfb8` | `main` |
 | 24 | 2026-10-31 | 品牌更名 ZenAPI Next（BrandMark 徽章 + worker 文本） | `a878b4e`, `0b79fb9` | `main` |
