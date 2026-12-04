@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/api-worker/backend/settings-config.md", "reason": "新增 model_default_prices settings 键、30s 热缓存与读宽写严契约"}
+{"file": ".trellis/spec/api-worker/backend/usage-accounting.md", "reason": "计费取价、缓存价优先级与用量落账口径，防止破坏既有计费纪律"}
+{"file": ".trellis/spec/api-worker/backend/patch-update-semantics.md", "reason": "渠道覆盖重置/保留/清除的三态语义与纯函数 resolver 模式"}
+{"file": ".trellis/spec/api-worker/backend/error-handling.md", "reason": "新 API 的 jsonError 形态与 snake_case 错误码规范"}
+{"file": ".trellis/spec/api-worker/backend/quality-guidelines.md", "reason": "Worker 测试、Biome、类型门禁与路由薄壳要求"}
+{"file": ".trellis/spec/api-worker-ui/frontend/quality-guidelines.md", "reason": "前端 0-error/a11y 门禁与全仓 check 簿记注意事项"}
+{"file": ".trellis/spec/api-worker-ui/frontend/component-guidelines.md", "reason": "ModelsView 弹层、Modal 关闭动画与 Hono JSX DOM 注意事项"}

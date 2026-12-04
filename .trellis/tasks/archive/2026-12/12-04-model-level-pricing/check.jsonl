@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/api-worker/backend/settings-config.md", "reason": "检查默认价键是否接入热缓存、备份与严格写入校验"}
+{"file": ".trellis/spec/api-worker/backend/usage-accounting.md", "reason": "检查两代理计费优先级、缓存回退与未定价=0 语义"}
+{"file": ".trellis/spec/api-worker/backend/patch-update-semantics.md", "reason": "检查渠道覆盖 reset 与旧三态 API 兼容性"}
+{"file": ".trellis/spec/api-worker/backend/quality-guidelines.md", "reason": "检查测试是否实跑、门禁全绿、路由逻辑是否过度下沉"}
+{"file": ".trellis/spec/api-worker-ui/frontend/quality-guidelines.md", "reason": "检查前端 lint/a11y/typecheck 无新增问题"}
+{"file": ".trellis/spec/api-worker-ui/frontend/component-guidelines.md", "reason": "检查定价弹层是否沿用 Modal 与关闭动画约定"}
