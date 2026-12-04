@@ -920,3 +920,47 @@ UsageView 行展开详情面板：错误详情(JSON 提取+原始报文)/缓存 
 
 - 上线后用真实 gemini 渠道冒烟：Claude Code 工具回环的签名闭环、thinkingLevel 枚举大小写是否被接受、实际的 400 面
 - 候选后续：B 档 gemini 入站；anthropic 入站 thinking 配置映射到档位；chat→anthropic 枢纽的缓存拆分（会改既有计费，属产品决策）
+
+## Session 28: 模型级默认定价与渠道覆盖（任务 12-04-model-level-pricing）
+
+**Date**: 2026-12-04
+**Task**: 模型级默认定价与渠道覆盖（任务 12-04-model-level-pricing）
+**Branch**: `main`
+
+### Summary
+
+修复模型广场别名卡片同时丢失“别名/定价”按钮的问题，并按用户拍板实现“模型默认价 + 渠道覆盖”：模型广场按真实模型 ID 配置默认价，未覆盖渠道自动继承；渠道页保留字段级覆盖。别名与 alias_only 卡片保留定价入口，native/alias 同 ID 碰撞别名声义优先。
+
+### Main Changes
+
+- 新增 `model-pricing.ts`：默认价 JSON 解析/序列化、字段级有效价、缓存价回退、价格来源、已解析 override 复用
+- 新增 `model-catalog.ts`：admin/public/user 共享聚合，排序消除顺序依赖，alias 优先，多别名字典序展示目标，每渠道只解析一次 `models_json`
+- 默认价存 settings `model_default_prices`，零 DDL；接入 30s 代理热缓存与备份白名单
+- 默认价 GET/PUT/DELETE API；null-safe CAS 最多 3 次，冲突 409；统一模型 ID 校验
+- 旧渠道价 API 保持兼容，新增 `reset:true` 清除覆盖
+- OpenAI / Anthropic 代理按 `selectedModelName` + 同一 settings 快照取有效价，零新增 DB 查询
+- 模型广场弹层改为模型默认价，渠道有效价只读并显示默认/覆盖/部分覆盖；保存失败保留草稿
+- 新增 `model-pricing.md` code-spec，AGENTS.md §8 与 backend spec index 同步
+
+### Testing
+
+- [OK] `bun run check` exit 0（仅存量 warnings/infos）
+- [OK] `bun run typecheck` exit 0
+- [OK] `bunx vitest run`：65 个测试文件 / 1427 个用例全绿
+- [OK] 真实浏览器 + mock API：别名卡片仅“定价”、原生双按钮；别名弹层显示真实模型 ID；保存默认价后无覆盖渠道刷新、覆盖渠道保持不变
+- [OK] trellis-check 独立审查：无 High/P0/P1；3 个 P2（目录重复解析、并发丢更新、保存失败丢草稿）与 1 个 P3（ID 校验）已修复并复核
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `21b36e5` | feat(pricing): add model-level default prices with channel overrides |
+| `bba5ab8` | chore(task): archive 12-04-model-level-pricing |
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 部署后真实渠道冒烟：默认价生效、渠道覆盖优先、别名 alias_only 计费
