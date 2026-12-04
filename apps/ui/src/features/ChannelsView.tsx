@@ -108,7 +108,7 @@ const ModelPricingEditor = ({
 		<div class="mt-3 rounded-lg border border-stone-200 bg-stone-50 p-3">
 			<div class="mb-2 flex items-center justify-between flex-wrap gap-2">
 				<p class="text-xs font-medium uppercase tracking-widest text-stone-400">
-					模型定价
+					渠道覆盖价
 				</p>
 				<div class="flex items-center gap-1.5 flex-wrap">
 					<span class="text-xs text-stone-400">
@@ -140,6 +140,9 @@ const ModelPricingEditor = ({
 					</button>
 				</div>
 			</div>
+			<p class="mb-2 text-xs text-stone-400">
+				此处价格优先于模型默认价；留空的字段继承模型默认价。
+			</p>
 			<div class="space-y-2">
 				{parsed.map((m, i) => (
 					<div

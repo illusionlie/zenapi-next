@@ -1,12 +1,26 @@
-import { Hono } from "hono";
+import type { D1Database } from "@cloudflare/workers-types";
+import { type Context, Hono } from "hono";
 import type { AppEnv } from "../env";
-import {
-	extractModelIds,
-	extractModelPricings,
-	modelsToJson,
-} from "../services/channel-models";
+import { extractModelPricings, modelsToJson } from "../services/channel-models";
 import { listActiveChannels } from "../services/channel-repo";
 import { loadAllChannelAliasesGrouped } from "../services/model-aliases";
+import {
+	buildModelCatalog,
+	type ModelCatalogChannel,
+} from "../services/model-catalog";
+import {
+	isValidModelId,
+	MODEL_PRICE_FIELDS,
+	type ModelPriceField,
+	parseModelDefaultPrices,
+	serializeModelDefaultPrices,
+} from "../services/model-pricing";
+import type { ModelPriceInfo } from "../services/pricing";
+import {
+	compareAndSwapSetting,
+	getModelDefaultPrices,
+	MODEL_DEFAULT_PRICES_KEY,
+} from "../services/settings";
 import {
 	loadModelChannelLatency,
 	loadModelDailyUsage,
@@ -17,13 +31,16 @@ import { jsonError } from "../utils/http";
 
 const models = new Hono<AppEnv>();
 
-type ChannelInfo = {
-	id: string;
-	name: string;
-	input_price: number | null;
-	output_price: number | null;
-	cache_read_price: number | null;
-	cache_write_price: number | null;
+function invalidModelId(c: Context<AppEnv>) {
+	return jsonError(c, 400, "invalid_model_id", "invalid_model_id");
+}
+
+// The parameterized routes cannot match a missing path segment. Keep the
+// empty-ID contract explicit for both spellings accepted by Hono.
+models.on(["GET", "PUT", "DELETE"], "/default-prices", invalidModelId);
+models.on(["GET", "PUT", "DELETE"], "/default-prices/", invalidModelId);
+
+type ChannelInfo = ModelCatalogChannel & {
 	avg_latency_ms: number | null;
 };
 
@@ -32,6 +49,7 @@ type DailyUsage = { day: string; requests: number; tokens: number };
 type ModelResult = {
 	id: string;
 	real_model_id: string | null;
+	default_price: ModelPriceInfo | null;
 	channels: ChannelInfo[];
 	total_requests: number;
 	total_tokens: number;
@@ -40,145 +58,84 @@ type ModelResult = {
 	daily: DailyUsage[];
 };
 
-type ChannelPrice = {
-	input_price: number | null;
-	output_price: number | null;
-	cache_read_price: number | null;
-	cache_write_price: number | null;
-};
+function parseDefaultPricePayload(
+	body: unknown,
+): Record<string, unknown> | null {
+	if (body === null || typeof body !== "object" || Array.isArray(body)) {
+		return null;
+	}
+
+	const price: Record<string, unknown> = {};
+	for (const [field, value] of Object.entries(body)) {
+		if (!MODEL_PRICE_FIELDS.includes(field as ModelPriceField)) return null;
+		if (value === undefined || value === null || value === 0) continue;
+		if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+			return null;
+		}
+		price[field] = value;
+	}
+	return price;
+}
+
+const MODEL_DEFAULT_PRICES_CAS_ATTEMPTS = 3;
+
+type ModelDefaultPricesUpdateResult =
+	| { ok: true; value: string }
+	| {
+			ok: false;
+			code: "invalid_model_default_prices" | "model_default_prices_conflict";
+	  };
 
 /**
- * Computes the effective model→channel mapping using per-channel aliases.
- *
- * For each channel C and each model M in C.models_json:
- *   aliases = channel_model_aliases WHERE channel_id=C AND model_id=M
- *   is_alias_only = any alias row has alias_only=1
- *
- *   if NOT is_alias_only:
- *     effectiveMap[M.id] += C    // original name routes to C
- *
- *   for each alias A in aliases:
- *     effectiveMap[A.alias] += C  // alias name routes to C
+ * Serializes the read-modify-write cycle so concurrent edits to different
+ * model IDs are retried against the latest snapshot instead of overwriting
+ * each other. The CAS statement itself is the atomicity boundary.
  */
-function computeEffectiveMapping(
-	channels: Array<{ id: string; name: string; models_json?: string | null }>,
-	aliasGroups: Map<
-		string,
-		Map<string, { aliases: string[]; alias_only: boolean }>
-	>,
-	pricingMap: Map<string, Map<string, ChannelPrice>>,
-): Map<
-	string,
-	{
-		realModelId: string | null;
-		channels: Map<
-			string,
-			{
-				id: string;
-				name: string;
-				input_price: number | null;
-				output_price: number | null;
-				cache_read_price: number | null;
-				cache_write_price: number | null;
-			}
-		>;
-	}
-> {
-	const effectiveMap = new Map<
-		string,
-		{
-			realModelId: string | null;
-			channels: Map<
-				string,
-				{
-					id: string;
-					name: string;
-					input_price: number | null;
-					output_price: number | null;
-					cache_read_price: number | null;
-					cache_write_price: number | null;
-				}
-			>;
+async function updateModelDefaultPrices(
+	db: D1Database,
+	update: (prices: Record<string, unknown>) => void,
+): Promise<ModelDefaultPricesUpdateResult> {
+	for (
+		let attempt = 0;
+		attempt < MODEL_DEFAULT_PRICES_CAS_ATTEMPTS;
+		attempt++
+	) {
+		const expectedValue = await getModelDefaultPrices(db);
+		const prices: Record<string, unknown> = Object.assign(
+			Object.create(null) as Record<string, unknown>,
+			parseModelDefaultPrices(expectedValue),
+		);
+		update(prices);
+
+		const serialized = serializeModelDefaultPrices(prices);
+		if (!serialized.ok) {
+			return { ok: false, code: "invalid_model_default_prices" };
 		}
-	>();
-
-	const getOrCreate = (name: string, realModelId: string | null) => {
-		let entry = effectiveMap.get(name);
-		if (!entry) {
-			entry = { realModelId, channels: new Map() };
-			effectiveMap.set(name, entry);
-		}
-		return entry;
-	};
-
-	for (const channel of channels) {
-		const modelIds = extractModelIds(channel);
-		const channelAliases = aliasGroups.get(channel.id);
-		const channelPricing = pricingMap.get(channel.id);
-
-		for (const modelId of modelIds) {
-			const aliasInfo = channelAliases?.get(modelId);
-			const isAliasOnly = aliasInfo?.alias_only ?? false;
-			const pricing = channelPricing?.get(modelId);
-			const chInfo = {
-				id: channel.id,
-				name: channel.name,
-				input_price: pricing?.input_price ?? null,
-				output_price: pricing?.output_price ?? null,
-				cache_read_price: pricing?.cache_read_price ?? null,
-				cache_write_price: pricing?.cache_write_price ?? null,
-			};
-
-			// Original name routes to this channel (unless alias_only)
-			if (!isAliasOnly) {
-				const entry = getOrCreate(modelId, null);
-				entry.channels.set(channel.id, chInfo);
-			}
-
-			// Each alias routes to this channel
-			if (aliasInfo) {
-				for (const alias of aliasInfo.aliases) {
-					const entry = getOrCreate(alias, modelId);
-					entry.channels.set(channel.id, chInfo);
-				}
-			}
+		if (
+			await compareAndSwapSetting(
+				db,
+				MODEL_DEFAULT_PRICES_KEY,
+				expectedValue,
+				serialized.value,
+			)
+		) {
+			return { ok: true, value: serialized.value };
 		}
 	}
-
-	return effectiveMap;
+	return { ok: false, code: "model_default_prices_conflict" };
 }
 
 /**
  * Returns aggregated models with pricing, latency, and usage stats.
  */
 models.get("/", async (c) => {
-	const channels = await listActiveChannels(c.env.DB);
-
-	// Build per-channel pricing maps
-	const pricingMap = new Map<string, Map<string, ChannelPrice>>();
-	for (const channel of channels) {
-		const pricings = extractModelPricings(channel);
-		const modelPriceMap = new Map<string, ChannelPrice>();
-		for (const p of pricings) {
-			modelPriceMap.set(p.id, {
-				input_price: p.input_price ?? null,
-				output_price: p.output_price ?? null,
-				cache_read_price: p.cache_read_price ?? null,
-				cache_write_price: p.cache_write_price ?? null,
-			});
-		}
-		pricingMap.set(channel.id, modelPriceMap);
-	}
-
-	// Load alias data
-	const aliasGroups = await loadAllChannelAliasesGrouped(c.env.DB);
-
-	// Compute effective mapping
-	const effectiveMap = computeEffectiveMapping(
-		channels,
-		aliasGroups,
-		pricingMap,
-	);
+	const [channels, aliasGroups, defaultPricesRaw] = await Promise.all([
+		listActiveChannels(c.env.DB),
+		loadAllChannelAliasesGrouped(c.env.DB),
+		getModelDefaultPrices(c.env.DB),
+	]);
+	const defaultPrices = parseModelDefaultPrices(defaultPricesRaw);
+	const effectiveMap = buildModelCatalog(channels, aliasGroups, defaultPrices);
 
 	// Aggregate usage stats: complete past days from usage_stats_daily (30d
 	// rollup + 7d rollup for the daily series), today's raw rows merged on top.
@@ -240,26 +197,22 @@ models.get("/", async (c) => {
 	// Build result from effective mapping
 	const results: ModelResult[] = [];
 	for (const [callableName, entry] of effectiveMap) {
-		// Usage: look up by callable name first, then by real model id
+		// Usage and default pricing target the deterministic real model identity.
 		const usageKey = entry.realModelId ?? callableName;
 		const usage = usageMap.get(callableName) ?? usageMap.get(usageKey);
 
-		// Enrich channels with per-channel latency
-		const enrichedChannels: ChannelInfo[] = [];
-		for (const [, ch] of entry.channels) {
-			const latencyKey = `${usageKey}:${ch.id}`;
-			enrichedChannels.push({
+		const enrichedChannels: ChannelInfo[] = entry.channels.map((ch) => {
+			const latency = channelLatencyMap.get(`${usageKey}:${ch.id}`);
+			return {
 				...ch,
-				avg_latency_ms:
-					channelLatencyMap.get(latencyKey) != null
-						? Math.round(channelLatencyMap.get(latencyKey)!)
-						: null,
-			});
-		}
+				avg_latency_ms: latency != null ? Math.round(latency) : null,
+			};
+		});
 
 		results.push({
 			id: callableName,
 			real_model_id: entry.realModelId,
+			default_price: defaultPrices[usageKey] ?? null,
 			channels: enrichedChannels,
 			total_requests: usage?.total_requests ?? 0,
 			total_tokens: usage?.total_tokens ?? 0,
@@ -272,6 +225,64 @@ models.get("/", async (c) => {
 	}
 
 	return c.json({ models: results });
+});
+
+models.get("/default-prices/:modelId", async (c) => {
+	const modelId = c.req.param("modelId");
+	if (!isValidModelId(modelId)) return invalidModelId(c);
+	const prices = parseModelDefaultPrices(await getModelDefaultPrices(c.env.DB));
+	return c.json({ model_id: modelId, price: prices[modelId] ?? null });
+});
+
+models.put("/default-prices/:modelId", async (c) => {
+	const modelId = c.req.param("modelId");
+	if (!isValidModelId(modelId)) return invalidModelId(c);
+	const body = await c.req.json().catch(() => null);
+	const price = parseDefaultPricePayload(body);
+	if (!price) {
+		return jsonError(
+			c,
+			400,
+			"invalid_model_default_prices",
+			"invalid_model_default_prices",
+		);
+	}
+
+	const updated = await updateModelDefaultPrices(c.env.DB, (prices) => {
+		if (price.input_price === undefined && price.output_price === undefined) {
+			delete prices[modelId];
+		} else {
+			prices[modelId] = price;
+		}
+	});
+	if (!updated.ok) {
+		return jsonError(
+			c,
+			updated.code === "model_default_prices_conflict" ? 409 : 400,
+			updated.code,
+			updated.code,
+		);
+	}
+
+	const savedPrices = parseModelDefaultPrices(updated.value);
+	return c.json({ ok: true, price: savedPrices[modelId] ?? null });
+});
+
+models.delete("/default-prices/:modelId", async (c) => {
+	const modelId = c.req.param("modelId");
+	if (!isValidModelId(modelId)) return invalidModelId(c);
+	const updated = await updateModelDefaultPrices(c.env.DB, (prices) => {
+		delete prices[modelId];
+	});
+	if (!updated.ok) {
+		return jsonError(
+			c,
+			updated.code === "model_default_prices_conflict" ? 409 : 400,
+			updated.code,
+			updated.code,
+		);
+	}
+	return c.json({ ok: true });
 });
 
 /**
@@ -323,25 +334,32 @@ models.put("/prices/:modelId", async (c) => {
 			);
 		}
 
-		entry.input_price =
-			item.input_price != null ? Number(item.input_price) : entry.input_price;
-		entry.output_price =
-			item.output_price != null
-				? Number(item.output_price)
-				: entry.output_price;
-		// cache 字段三态：undefined 保留现值 / null 清除（回落全局倍率）/ 数字设置
-		//（清除态置 undefined，modelsToJson 对 != null 才序列化，落库即缺省）
-		if (item.cache_read_price !== undefined) {
-			entry.cache_read_price =
-				item.cache_read_price === null
-					? undefined
-					: Number(item.cache_read_price);
-		}
-		if (item.cache_write_price !== undefined) {
-			entry.cache_write_price =
-				item.cache_write_price === null
-					? undefined
-					: Number(item.cache_write_price);
+		if (item.reset === true) {
+			entry.input_price = undefined;
+			entry.output_price = undefined;
+			entry.cache_read_price = undefined;
+			entry.cache_write_price = undefined;
+		} else {
+			entry.input_price =
+				item.input_price != null ? Number(item.input_price) : entry.input_price;
+			entry.output_price =
+				item.output_price != null
+					? Number(item.output_price)
+					: entry.output_price;
+			// cache 字段三态：undefined 保留现值 / null 清除（回落全局倍率）/ 数字设置
+			//（清除态置 undefined，modelsToJson 对 != null 才序列化，落库即缺省）
+			if (item.cache_read_price !== undefined) {
+				entry.cache_read_price =
+					item.cache_read_price === null
+						? undefined
+						: Number(item.cache_read_price);
+			}
+			if (item.cache_write_price !== undefined) {
+				entry.cache_write_price =
+					item.cache_write_price === null
+						? undefined
+						: Number(item.cache_write_price);
+			}
 		}
 
 		const updatedJson = modelsToJson(pricings);

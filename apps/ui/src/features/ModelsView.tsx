@@ -1,6 +1,11 @@
-import type { Child } from "hono/jsx/dom";
 import { useEffect, useMemo, useRef, useState } from "hono/jsx/dom";
-import type { ModelItem } from "../core/types";
+import { getModelCardActions } from "../core/model-card-actions";
+import type {
+	ModelChannel,
+	ModelItem,
+	ModelPrice,
+	ModelPriceField,
+} from "../core/types";
 import { buildPageItems } from "../core/utils";
 import { Modal } from "./Modal";
 
@@ -11,16 +16,7 @@ type ModelsViewProps = {
 		aliases: string[],
 		aliasOnly?: boolean,
 	) => Promise<void>;
-	onPriceSave?: (
-		modelId: string,
-		prices: Array<{
-			channel_id: string;
-			input_price: number;
-			output_price: number;
-			cache_read_price: number | null;
-			cache_write_price: number | null;
-		}>,
-	) => Promise<void>;
+	onDefaultPriceSave?: (modelId: string, price: ModelPrice) => Promise<void>;
 };
 
 const MiniSparkline = ({
@@ -94,6 +90,12 @@ const ModelCard = ({
 	onAliasClick?: () => void;
 	onPriceClick?: () => void;
 }) => {
+	const actions = getModelCardActions({
+		realModelId: model.real_model_id,
+		hasAliasCallback: Boolean(onAliasClick),
+		hasPriceCallback: Boolean(onPriceClick),
+	});
+
 	return (
 		<div class="rounded-xl border border-stone-200 bg-white p-4 shadow-sm transition-shadow hover:shadow-md">
 			<div class="mb-2 flex items-start justify-between gap-2">
@@ -108,7 +110,7 @@ const ModelCard = ({
 					)}
 				</div>
 				<div class="flex shrink-0 items-center gap-1.5">
-					{onAliasClick && !model.real_model_id && (
+					{actions.includes("alias") && (
 						<button
 							type="button"
 							class="rounded-full border border-stone-200 bg-white px-2 py-0.5 text-xs text-stone-500 transition-colors hover:border-amber-300 hover:text-amber-600"
@@ -117,7 +119,7 @@ const ModelCard = ({
 							别名
 						</button>
 					)}
-					{onPriceClick && !model.real_model_id && (
+					{actions.includes("price") && (
 						<button
 							type="button"
 							class="rounded-full border border-stone-200 bg-white px-2 py-0.5 text-xs text-stone-500 transition-colors hover:border-emerald-300 hover:text-emerald-600"
@@ -395,46 +397,91 @@ const AliasEditModal = ({
 	);
 };
 
+const MODEL_PRICE_FORM_FIELDS: Array<{
+	key: ModelPriceField;
+	label: string;
+	shortLabel: string;
+	placeholder: string;
+}> = [
+	{
+		key: "input_price",
+		label: "输入价格",
+		shortLabel: "输入",
+		placeholder: "未设置",
+	},
+	{
+		key: "output_price",
+		label: "输出价格",
+		shortLabel: "输出",
+		placeholder: "未设置",
+	},
+	{
+		key: "cache_read_price",
+		label: "缓存读价格",
+		shortLabel: "缓存读",
+		placeholder: "跟随倍率",
+	},
+	{
+		key: "cache_write_price",
+		label: "缓存写价格",
+		shortLabel: "缓存写",
+		placeholder: "跟随倍率",
+	},
+];
+
+const toPriceInputValue = (value: number | null | undefined) =>
+	value != null ? String(value) : "";
+
+const isInvalidPriceInput = (value: string) => {
+	if (value === "") return false;
+	const parsed = Number(value);
+	return !Number.isFinite(parsed) || parsed < 0;
+};
+
+const getChannelPriceBadge = (channel: ModelChannel) => {
+	if (channel.price_source === "none") {
+		return {
+			label: "未定价",
+			className: "bg-stone-100 text-stone-500",
+		};
+	}
+	if (channel.price_source === "default") {
+		return {
+			label: "默认价",
+			className: "bg-emerald-50 text-emerald-700",
+		};
+	}
+	const isPartial =
+		channel.override_fields.length < MODEL_PRICE_FORM_FIELDS.length;
+	return {
+		label: isPartial ? "部分覆盖" : "渠道覆盖",
+		className: isPartial
+			? "bg-amber-50 text-amber-700"
+			: "bg-blue-50 text-blue-700",
+	};
+};
+
 const PriceEditModal = ({
 	modelId,
+	realModelId,
+	defaultPrice,
 	channels,
 	onSave,
 	onClose,
 }: {
 	modelId: string;
-	channels: Array<{
-		id: string;
-		name: string;
-		input_price: number | null;
-		output_price: number | null;
-		cache_read_price: number | null;
-		cache_write_price: number | null;
-	}>;
-	onSave: (
-		prices: Array<{
-			channel_id: string;
-			input_price: number;
-			output_price: number;
-			cache_read_price: number | null;
-			cache_write_price: number | null;
-		}>,
-	) => Promise<void>;
+	realModelId: string;
+	defaultPrice: ModelPrice | null;
+	channels: ModelChannel[];
+	onSave: (price: ModelPrice) => Promise<void>;
 	onClose: () => void;
 }) => {
-	const [prices, setPrices] = useState(() =>
-		channels.map((ch) => ({
-			channel_id: ch.id,
-			name: ch.name,
-			input_price: ch.input_price != null ? String(ch.input_price) : "",
-			output_price: ch.output_price != null ? String(ch.output_price) : "",
-			cache_read_price:
-				ch.cache_read_price != null ? String(ch.cache_read_price) : "",
-			cache_write_price:
-				ch.cache_write_price != null ? String(ch.cache_write_price) : "",
-		})),
-	);
-	const [batchInput, setBatchInput] = useState("");
-	const [batchOutput, setBatchOutput] = useState("");
+	const [price, setPrice] = useState<Record<ModelPriceField, string>>(() => ({
+		input_price: toPriceInputValue(defaultPrice?.input_price),
+		output_price: toPriceInputValue(defaultPrice?.output_price),
+		cache_read_price: toPriceInputValue(defaultPrice?.cache_read_price),
+		cache_write_price: toPriceInputValue(defaultPrice?.cache_write_price),
+	}));
 	const [saving, setSaving] = useState(false);
 	const [closing, setClosing] = useState(false);
 	const closeTimerRef = useRef<number | null>(null);
@@ -463,45 +510,34 @@ const PriceEditModal = ({
 		closeTimerRef.current = window.setTimeout(onClose, duration);
 	};
 
-	const handleFieldChange = (
-		index: number,
-		field:
-			| "input_price"
-			| "output_price"
-			| "cache_read_price"
-			| "cache_write_price",
-		value: string,
-	) => {
-		setPrices((prev) =>
-			prev.map((p, i) => (i === index ? { ...p, [field]: value } : p)),
-		);
+	const handleFieldChange = (field: ModelPriceField, value: string) => {
+		setPrice((prev) => ({ ...prev, [field]: value }));
 	};
 
-	const handleBatchApply = () => {
-		setPrices((prev) =>
-			prev.map((p) => ({
-				...p,
-				input_price: batchInput !== "" ? batchInput : p.input_price,
-				output_price: batchOutput !== "" ? batchOutput : p.output_price,
-			})),
-		);
-	};
+	const hasInvalidPrice = MODEL_PRICE_FORM_FIELDS.some(({ key }) =>
+		isInvalidPriceInput(price[key]),
+	);
 
 	const handleSave = async () => {
+		if (hasInvalidPrice) return;
 		setSaving(true);
 		try {
-			const payload = prices.map((p) => ({
-				channel_id: p.channel_id,
-				input_price: p.input_price !== "" ? Number(p.input_price) : 0,
-				output_price: p.output_price !== "" ? Number(p.output_price) : 0,
-				// 空串 = 清除（null → 回落全局倍率）；有值 = 设置绝对价
+			const payload: ModelPrice = {
+				input_price:
+					price.input_price === "" ? null : Number(price.input_price),
+				output_price:
+					price.output_price === "" ? null : Number(price.output_price),
 				cache_read_price:
-					p.cache_read_price !== "" ? Number(p.cache_read_price) : null,
+					price.cache_read_price === "" ? null : Number(price.cache_read_price),
 				cache_write_price:
-					p.cache_write_price !== "" ? Number(p.cache_write_price) : null,
-			}));
+					price.cache_write_price === ""
+						? null
+						: Number(price.cache_write_price),
+			};
 			await onSave(payload);
 			handleClose();
+		} catch {
+			// 调用方已提示错误；保留弹层与输入草稿，便于修正后重试。
 		} finally {
 			setSaving(false);
 		}
@@ -517,9 +553,14 @@ const PriceEditModal = ({
 			<div class="flex items-start justify-between gap-3">
 				<div>
 					<h3 class="mb-1 font-['Space_Grotesk'] text-lg tracking-tight text-stone-900">
-						编辑价格
+						模型默认价
 					</h3>
 					<p class="break-all text-xs text-stone-500">模型：{modelId}</p>
+					{realModelId !== modelId && (
+						<p class="mt-1 break-all text-xs text-amber-600">
+							实际定价模型：{realModelId}
+						</p>
+					)}
 				</div>
 				<button
 					type="button"
@@ -530,111 +571,100 @@ const PriceEditModal = ({
 				</button>
 			</div>
 
-			<div class="mt-4 space-y-2">
-				<div class="grid grid-cols-[1fr_4rem_4rem_4rem_4rem] gap-2 text-xs font-medium text-stone-400">
-					<span>渠道</span>
-					<span class="text-center">输入价</span>
-					<span class="text-center">输出价</span>
-					<span class="text-center">缓存读</span>
-					<span class="text-center">缓存写</span>
+			<div class="mt-5">
+				<div class="mb-3 flex items-center justify-between gap-2">
+					<h4 class="text-sm font-semibold text-stone-800">默认价格</h4>
+					<span class="text-xs text-stone-400">USD / 1M tokens</span>
 				</div>
-				{prices.map((p, index) => (
-					<div
-						key={p.channel_id}
-						class="grid grid-cols-[1fr_4rem_4rem_4rem_4rem] items-center gap-2 rounded-lg border border-stone-200 bg-stone-50 px-3 py-2"
-					>
-						<span class="truncate text-sm text-stone-700">{p.name}</span>
-						<input
-							type="number"
-							step="any"
-							class="w-full rounded-md border border-stone-200 bg-white px-2 py-1 text-center text-sm text-stone-900 focus:border-amber-400 focus:outline-none focus:ring-2 focus:ring-amber-200"
-							value={p.input_price}
-							onInput={(e) =>
-								handleFieldChange(
-									index,
-									"input_price",
-									(e.currentTarget as HTMLInputElement)?.value ?? "",
-								)
-							}
-						/>
-						<input
-							type="number"
-							step="any"
-							class="w-full rounded-md border border-stone-200 bg-white px-2 py-1 text-center text-sm text-stone-900 focus:border-amber-400 focus:outline-none focus:ring-2 focus:ring-amber-200"
-							value={p.output_price}
-							onInput={(e) =>
-								handleFieldChange(
-									index,
-									"output_price",
-									(e.currentTarget as HTMLInputElement)?.value ?? "",
-								)
-							}
-						/>
-						<input
-							type="number"
-							step="any"
-							placeholder="全局"
-							class="w-full rounded-md border border-stone-200 bg-white px-2 py-1 text-center text-sm text-stone-900 placeholder:text-stone-300 focus:border-amber-400 focus:outline-none focus:ring-2 focus:ring-amber-200"
-							value={p.cache_read_price}
-							onInput={(e) =>
-								handleFieldChange(
-									index,
-									"cache_read_price",
-									(e.currentTarget as HTMLInputElement)?.value ?? "",
-								)
-							}
-						/>
-						<input
-							type="number"
-							step="any"
-							placeholder="全局"
-							class="w-full rounded-md border border-stone-200 bg-white px-2 py-1 text-center text-sm text-stone-900 placeholder:text-stone-300 focus:border-amber-400 focus:outline-none focus:ring-2 focus:ring-amber-200"
-							value={p.cache_write_price}
-							onInput={(e) =>
-								handleFieldChange(
-									index,
-									"cache_write_price",
-									(e.currentTarget as HTMLInputElement)?.value ?? "",
-								)
-							}
-						/>
-					</div>
-				))}
-				<p class="text-xs text-stone-400">
-					缓存读/写留空 = 跟随系统设置的缓存倍率；填写则按绝对价（USD/1M）覆盖。
+				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+					{MODEL_PRICE_FORM_FIELDS.map((field) => (
+						<div key={field.key}>
+							<label
+								htmlFor={`model-default-${field.key}`}
+								class="mb-1 block text-xs font-medium text-stone-500"
+							>
+								{field.label}
+							</label>
+							<input
+								id={`model-default-${field.key}`}
+								type="number"
+								min="0"
+								step="any"
+								placeholder={field.placeholder}
+								class="w-full rounded-md border border-stone-200 bg-white px-3 py-2 text-sm text-stone-900 placeholder:text-stone-300 focus:border-amber-400 focus:outline-none focus:ring-2 focus:ring-amber-200"
+								value={price[field.key]}
+								onInput={(e) =>
+									handleFieldChange(
+										field.key,
+										(e.currentTarget as HTMLInputElement)?.value ?? "",
+									)
+								}
+							/>
+						</div>
+					))}
+				</div>
+				<p class="mt-2 text-xs text-stone-400">
+					输入与输出均留空或为 0 时清除默认价；缓存读/写留空时跟随全局倍率。
 				</p>
 			</div>
 
-			<div class="mt-4 rounded-lg border border-dashed border-stone-300 bg-stone-50 p-3">
-				<p class="mb-2 text-xs font-medium text-stone-500">批量设置</p>
-				<div class="flex items-center gap-2">
-					<input
-						type="number"
-						step="any"
-						class="w-24 rounded-md border border-stone-200 bg-white px-2 py-1 text-center text-sm text-stone-900 placeholder:text-stone-400 focus:border-amber-400 focus:outline-none focus:ring-2 focus:ring-amber-200"
-						placeholder="输入价格"
-						value={batchInput}
-						onInput={(e) =>
-							setBatchInput((e.currentTarget as HTMLInputElement)?.value ?? "")
-						}
-					/>
-					<input
-						type="number"
-						step="any"
-						class="w-24 rounded-md border border-stone-200 bg-white px-2 py-1 text-center text-sm text-stone-900 placeholder:text-stone-400 focus:border-amber-400 focus:outline-none focus:ring-2 focus:ring-amber-200"
-						placeholder="输出价格"
-						value={batchOutput}
-						onInput={(e) =>
-							setBatchOutput((e.currentTarget as HTMLInputElement)?.value ?? "")
-						}
-					/>
-					<button
-						type="button"
-						class="rounded-lg border border-stone-200 bg-white px-3 py-1 text-xs font-medium text-stone-700 transition-colors hover:bg-stone-50"
-						onClick={handleBatchApply}
-					>
-						应用全部
-					</button>
+			<div class="mt-5">
+				<div class="mb-1 flex items-center justify-between gap-2">
+					<h4 class="text-sm font-semibold text-stone-800">渠道有效价</h4>
+					<span class="rounded-full bg-stone-100 px-2 py-0.5 text-xs text-stone-500">
+						只读
+					</span>
+				</div>
+				<p class="text-xs text-stone-400">
+					渠道覆盖在渠道编辑页维护；以下为默认价与覆盖合并后的有效价格。
+				</p>
+				<div class="mt-3 space-y-2">
+					{channels.length === 0 ? (
+						<p class="rounded-lg border border-dashed border-stone-200 bg-stone-50 px-3 py-4 text-center text-xs text-stone-400">
+							暂无渠道
+						</p>
+					) : (
+						channels.map((channel) => {
+							const badge = getChannelPriceBadge(channel);
+							return (
+								<div
+									key={channel.id}
+									class="rounded-lg border border-stone-200 bg-stone-50 px-3 py-2.5"
+								>
+									<div class="flex items-center justify-between gap-2">
+										<span class="truncate text-sm text-stone-700">
+											{channel.name}
+										</span>
+										<span
+											class={`shrink-0 rounded-full px-2 py-0.5 text-xs font-medium ${badge.className}`}
+										>
+											{badge.label}
+										</span>
+									</div>
+									<div class="mt-2 grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+										{MODEL_PRICE_FORM_FIELDS.map((field) => {
+											const value = channel[field.key];
+											const isCacheField = field.key.startsWith("cache_");
+											return (
+												<div key={field.key} class="min-w-0">
+													<span class="block text-stone-400">
+														{field.shortLabel}
+													</span>
+													<span class="block break-all text-stone-700">
+														{value != null
+															? formatPrice(value)
+															: isCacheField
+																? "跟随倍率"
+																: "-"}
+													</span>
+												</div>
+											);
+										})}
+									</div>
+								</div>
+							);
+						})
+					)}
 				</div>
 			</div>
 
@@ -649,10 +679,10 @@ const PriceEditModal = ({
 				<button
 					type="button"
 					class="rounded-lg border border-stone-900 bg-stone-900 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-stone-800 disabled:opacity-60"
-					disabled={saving}
+					disabled={saving || hasInvalidPrice}
 					onClick={handleSave}
 				>
-					{saving ? "保存中..." : "保存"}
+					{saving ? "保存中..." : "保存默认价"}
 				</button>
 			</div>
 		</Modal>
@@ -664,7 +694,7 @@ const pageSizeOptions = [12, 24, 48];
 export const ModelsView = ({
 	models,
 	onAliasSave,
-	onPriceSave,
+	onDefaultPriceSave,
 }: ModelsViewProps) => {
 	const [search, setSearch] = useState("");
 	const [pageSize, setPageSize] = useState(12);
@@ -768,12 +798,10 @@ export const ModelsView = ({
 								key={model.id}
 								model={model}
 								onAliasClick={
-									onAliasSave && !model.real_model_id
-										? () => setAliasModelId(model.id)
-										: undefined
+									onAliasSave ? () => setAliasModelId(model.id) : undefined
 								}
 								onPriceClick={
-									onPriceSave && !model.real_model_id
+									onDefaultPriceSave
 										? () => setPriceModelId(model.id)
 										: undefined
 								}
@@ -860,11 +888,15 @@ export const ModelsView = ({
 						/>
 					);
 				})()}
-			{priceModel && onPriceSave && (
+			{priceModel && onDefaultPriceSave && (
 				<PriceEditModal
 					modelId={priceModel.id}
+					realModelId={priceModel.real_model_id ?? priceModel.id}
+					defaultPrice={priceModel.default_price}
 					channels={priceModel.channels}
-					onSave={(prices) => onPriceSave(priceModel.id, prices)}
+					onSave={(price) =>
+						onDefaultPriceSave(priceModel.real_model_id ?? priceModel.id, price)
+					}
 					onClose={() => setPriceModelId(null)}
 				/>
 			)}

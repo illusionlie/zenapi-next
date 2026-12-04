@@ -21,6 +21,7 @@
 | [Gemini Format](./gemini-format.md) | 渠道目标格式 gemini 契约（generateContent URL / x-goog-api-key、请求 / 响应 / usage 映射、thinkingLevel 直映、Schema 归一、thought-signature 载体与占位兜底、预设引擎守卫、count_tokens / 探测分支、错误矩阵） | ✅ Filled |
 | [PATCH Update Semantics](./patch-update-semantics.md) | 资源更新三态语义（undefined保留/null清除/值设置）与纯函数 resolver 模式 | ✅ Filled |
 | [Usage Accounting](./usage-accounting.md) | usage 解析→落库→聚合口径（缓存字段优先级链、Anthropic 折算防二次叠加、SSE raw 层逐字段合并、NULL≠0 分母、计费 batch 原子化与余额钳制 §8、预聚合两段拼装与防丢守卫 §9、延迟口径锚点契约 §10） | ✅ Filled |
+| [Model Pricing](./model-pricing.md) | 模型默认价 + 渠道字段覆盖、真实模型 ID 定价、别名身份优先、CAS 写入、有效价聚合与双代理计费契约 | ✅ Filled |
 | [Turnstile Auth](./turnstile-auth.md) | 登录入口人机验证契约（enforceTurnstile 接线、fail-open 边界、secret 零回显、错误码族） | ✅ Filled |
 
 ---

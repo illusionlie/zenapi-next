@@ -62,6 +62,7 @@ export const BACKUP_SETTINGS_EXPORT_KEYS: readonly string[] = [
 	"token_rpm_default",
 	"ip_auth_fail_limit",
 	"model_test_prompt",
+	"model_default_prices",
 	"debug_request_body_log",
 	"normalize_developer_role",
 	"turnstile_enabled",

@@ -25,6 +25,7 @@ import type {
 	DashboardData,
 	InviteCode,
 	ModelItem,
+	ModelPrice,
 	ModelTestResult,
 	MonitoringData,
 	Settings,
@@ -1319,26 +1320,21 @@ export const AdminApp = ({ token, updateToken, onNavigate }: AdminAppProps) => {
 		[apiFetch, loadModels],
 	);
 
-	const handlePriceSave = useCallback(
-		async (
-			modelId: string,
-			prices: Array<{
-				channel_id: string;
-				input_price: number;
-				output_price: number;
-				cache_read_price: number | null;
-				cache_write_price: number | null;
-			}>,
-		) => {
+	const handleDefaultPriceSave = useCallback(
+		async (modelId: string, price: ModelPrice) => {
 			try {
-				await apiFetch(`/api/models/prices/${encodeURIComponent(modelId)}`, {
-					method: "PUT",
-					body: JSON.stringify({ prices }),
-				});
+				await apiFetch(
+					`/api/models/default-prices/${encodeURIComponent(modelId)}`,
+					{
+						method: "PUT",
+						body: JSON.stringify(price),
+					},
+				);
 				await loadModels();
-				toast.success("价格已保存");
+				toast.success("模型默认价已保存");
 			} catch (error) {
 				toast.error((error as Error).message);
+				throw error;
 			}
 		},
 		[apiFetch, loadModels],
@@ -1507,7 +1503,7 @@ export const AdminApp = ({ token, updateToken, onNavigate }: AdminAppProps) => {
 				<ModelsView
 					models={data.models}
 					onAliasSave={handleAliasSave}
-					onPriceSave={handlePriceSave}
+					onDefaultPriceSave={handleDefaultPriceSave}
 				/>
 			);
 		}

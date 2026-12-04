@@ -319,6 +319,18 @@ export type Settings = {
 	turnstile_secret_key_set?: boolean;
 };
 
+export type ModelPrice = {
+	input_price: number | null;
+	output_price: number | null;
+	/** 缺省/null = 未配置绝对价，计费时跟随全局缓存倍率 */
+	cache_read_price?: number | null;
+	cache_write_price?: number | null;
+};
+
+export type ModelPriceField = keyof ModelPrice;
+
+export type ModelPriceSource = "override" | "default" | "none";
+
 export type ModelChannel = {
 	id: string;
 	name: string;
@@ -328,12 +340,18 @@ export type ModelChannel = {
 	cache_read_price: number | null;
 	/** 每模型缓存写绝对价覆盖（null = 未配置，跟随全局倍率） */
 	cache_write_price: number | null;
+	/** 当前有效价来源：渠道覆盖 / 模型默认价 / 未定价 */
+	price_source: ModelPriceSource;
+	/** 当前渠道显式覆盖的字段，用于区分完全覆盖与部分覆盖 */
+	override_fields: ModelPriceField[];
 	avg_latency_ms: number | null;
 };
 
 export type ModelItem = {
 	id: string;
 	real_model_id: string | null;
+	/** 按真实模型 ID 存储的默认价；别名卡片与原生卡片共用 */
+	default_price: ModelPrice | null;
 	channels: ModelChannel[];
 	total_requests: number;
 	total_tokens: number;

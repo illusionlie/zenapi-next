@@ -2,13 +2,15 @@ import { Hono } from "hono";
 import type { AppEnv } from "../env";
 import type { UserRecord } from "../middleware/userAuth";
 import { userAuth } from "../middleware/userAuth";
-import { extractModelPricings } from "../services/channel-models";
 import { listActiveChannels } from "../services/channel-repo";
 import { loadAllChannelAliasesGrouped } from "../services/model-aliases";
+import { buildModelCatalog } from "../services/model-catalog";
+import { parseModelDefaultPrices } from "../services/model-pricing";
 import {
 	getCheckinReward,
 	getLdcExchangeRate,
 	getLdcPaymentEnabled,
+	getModelDefaultPrices,
 } from "../services/settings";
 import {
 	resolveExpiresAtValue,
@@ -43,72 +45,37 @@ userApi.use("/*", userAuth);
  * Returns models visible to users using the effective mapping algorithm.
  */
 userApi.get("/models", async (c) => {
-	const channels = await listActiveChannels(c.env.DB);
+	const [channels, aliasGroups, defaultPricesRaw] = await Promise.all([
+		listActiveChannels(c.env.DB),
+		loadAllChannelAliasesGrouped(c.env.DB),
+		getModelDefaultPrices(c.env.DB),
+	]);
+	const catalog = buildModelCatalog(
+		channels,
+		aliasGroups,
+		parseModelDefaultPrices(defaultPricesRaw),
+	);
 
-	// Load alias data
-	const aliasGroups = await loadAllChannelAliasesGrouped(c.env.DB);
-
-	// Compute effective mapping
-	type ChannelEntry = {
-		id: string;
-		name: string;
-		input_price: number | null;
-		output_price: number | null;
-		cache_read_price: number | null;
-		cache_write_price: number | null;
-	};
-	const effectiveMap = new Map<
-		string,
-		{ channels: Map<string, ChannelEntry> }
-	>();
-
-	for (const channel of channels) {
-		const pricings = extractModelPricings(channel);
-		const chAliases = aliasGroups.get(channel.id);
-
-		for (const p of pricings) {
-			const aliasInfo = chAliases?.get(p.id);
-			const isAliasOnly = aliasInfo?.alias_only ?? false;
-			const chInfo: ChannelEntry = {
-				id: channel.id,
-				name: channel.name,
-				input_price: p.input_price ?? null,
-				output_price: p.output_price ?? null,
-				cache_read_price: p.cache_read_price ?? null,
-				cache_write_price: p.cache_write_price ?? null,
-			};
-
-			// Original name (unless alias_only)
-			if (!isAliasOnly) {
-				let entry = effectiveMap.get(p.id);
-				if (!entry) {
-					entry = { channels: new Map() };
-					effectiveMap.set(p.id, entry);
-				}
-				entry.channels.set(channel.id, chInfo);
-			}
-
-			// Alias names
-			if (aliasInfo) {
-				for (const alias of aliasInfo.aliases) {
-					let entry = effectiveMap.get(alias);
-					if (!entry) {
-						entry = { channels: new Map() };
-						effectiveMap.set(alias, entry);
-					}
-					entry.channels.set(channel.id, chInfo);
-				}
-			}
-		}
-	}
-
-	const models: Array<{ id: string; channels: ChannelEntry[] }> = [];
-	for (const [callableName, entry] of effectiveMap) {
-		models.push({
-			id: callableName,
-			channels: Array.from(entry.channels.values()),
-		});
-	}
+	const models = [...catalog].map(([id, entry]) => ({
+		id,
+		channels: entry.channels.map(
+			({
+				id: channelId,
+				name,
+				input_price,
+				output_price,
+				cache_read_price,
+				cache_write_price,
+			}) => ({
+				id: channelId,
+				name,
+				input_price,
+				output_price,
+				cache_read_price,
+				cache_write_price,
+			}),
+		),
+	}));
 
 	// Filter by the current user's model allowlist (null = unrestricted)
 	const userRecord = c.get("userRecord") as UserRecord;

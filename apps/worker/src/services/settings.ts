@@ -29,6 +29,17 @@ async function readSetting(
 	return setting?.value ? String(setting.value) : null;
 }
 
+async function readRawSetting(
+	db: D1Database,
+	key: string,
+): Promise<string | null> {
+	const setting = await db
+		.prepare("SELECT value FROM settings WHERE key = ?")
+		.bind(key)
+		.first<{ value?: string | null }>();
+	return setting?.value == null ? null : String(setting.value);
+}
+
 async function upsertSetting(
 	db: D1Database,
 	key: string,
@@ -40,6 +51,27 @@ async function upsertSetting(
 		)
 		.bind(key, value, nowIso())
 		.run();
+}
+
+/**
+ * Atomically replaces a setting only when its stored value still matches the
+ * caller's read snapshot. `IS ?` makes the comparison null-safe: a missing key
+ * (or a legacy NULL value) matches an expected null without a separate query.
+ * Returns false when another writer changed the value after it was read.
+ */
+export async function compareAndSwapSetting(
+	db: D1Database,
+	key: string,
+	expectedValue: string | null,
+	value: string,
+): Promise<boolean> {
+	const result = await db
+		.prepare(
+			"INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at WHERE settings.value IS ?",
+		)
+		.bind(key, value, nowIso(), expectedValue)
+		.run();
+	return result.meta.changes === 1;
 }
 
 /** Raw settings-table read: key → stored value (null for a NULL column). */
@@ -985,14 +1017,35 @@ export async function setCacheWriteRatio(
 	await upsertSetting(db, CACHE_WRITE_RATIO_KEY, value.toString());
 }
 
+// Model default prices (raw JSON; validation lives in services/model-pricing.ts)
+
+export const MODEL_DEFAULT_PRICES_KEY = "model_default_prices";
+
+/** Reads the serialized model default-price map (null when unset). */
+export async function getModelDefaultPrices(
+	db: D1Database,
+): Promise<string | null> {
+	return readRawSetting(db, MODEL_DEFAULT_PRICES_KEY);
+}
+
+/** Stores an already validated/serialized model default-price map. */
+export async function setModelDefaultPrices(
+	db: D1Database,
+	value: string,
+): Promise<void> {
+	await upsertSetting(db, MODEL_DEFAULT_PRICES_KEY, value);
+}
+
 // Proxy runtime settings snapshot (header policy ×2 + retry ×2 + developer
-// normalize flag + client rate limits ×2 + cache billing ratios ×2, cached read)
+// normalize flag + client rate limits ×2 + cache billing ratios ×2 + model
+// default prices, cached read)
 
 /**
- * The nine settings keys the proxy hot path consumes, read in one query:
+ * The ten settings keys the proxy hot path consumes, read in one query:
  * global header policy (extra/remove) + retry config (rounds/delay) + the
  * developer-role normalization flag + the client rate-limit pair
- * (token RPM default, IP auth-failure limit) + the cache billing ratio pair.
+ * (token RPM default, IP auth-failure limit) + the cache billing ratio pair +
+ * the model default-price map.
  */
 export const PROXY_SETTING_KEYS = [
 	PROXY_EXTRA_HEADERS_KEY,
@@ -1004,6 +1057,7 @@ export const PROXY_SETTING_KEYS = [
 	IP_AUTH_FAIL_LIMIT_KEY,
 	CACHE_READ_RATIO_KEY,
 	CACHE_WRITE_RATIO_KEY,
+	MODEL_DEFAULT_PRICES_KEY,
 ] as const;
 
 const PROXY_SETTINGS_CACHE_KEY = "proxy";
@@ -1016,14 +1070,14 @@ const PROXY_SETTINGS_CACHE_KEY = "proxy";
 const proxySettingsCaches = new WeakMap<D1Database, TtlCache<SettingsRawMap>>();
 
 /**
- * Loads the seven proxy runtime settings keys with a single SQL query,
+ * Loads the ten proxy runtime settings keys with a single SQL query,
  * memoized PROXY_SETTINGS_CACHE_TTL_MS per db binding. Only the raw
  * settings-table read is cached — callers re-run the pure fallback-chain /
  * clamp / fail-open parsers (resolveProxyRetryConfig,
- * parseHeaderPolicyFromRaw, resolveRateLimitConfig) on every call, so the
- * tiered fallback semantics are untouched (the existing settings tests keep
- * passing unchanged). Management edits become visible within the TTL window
- * (documented staleness bound, AGENTS §8).
+ * parseHeaderPolicyFromRaw, resolveRateLimitConfig,
+ * resolveCacheRatioConfig, parseModelDefaultPrices) on every call, so the
+ * tiered fallback semantics are untouched. Management edits become visible
+ * within the TTL window (documented staleness bound, AGENTS §8).
  */
 export async function loadProxySettingsCached(
 	db: D1Database,

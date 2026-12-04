@@ -45,9 +45,14 @@ import {
 	loadChannelAliasesByAlias,
 	loadChannelAliasOnlyMap,
 } from "../services/model-aliases";
-import { calculateCost, getModelPrice } from "../services/pricing";
+import {
+	parseModelDefaultPrices,
+	resolveEffectiveModelPrice,
+} from "../services/model-pricing";
+import { calculateCost } from "../services/pricing";
 import {
 	loadProxySettingsCached,
+	MODEL_DEFAULT_PRICES_KEY,
 	resolveCacheRatioConfig,
 	resolveProxyRetryConfig,
 	type SettingsRawMap,
@@ -240,6 +245,11 @@ anthropicProxy.post("/messages", tokenAuth, async (c) => {
 	// 重试配置三级回退链（settings → env → 默认，含 clamp）从 raw map 纯解析，
 	// 每次照常执行。与 /messages/count_tokens 共享 loadAnthropicProxyHotState。
 	const hotState = await loadAnthropicProxyHotState(c.env.DB, model);
+	// 与 OpenAI 代理同源：默认价每请求从 settings 快照纯解析一次，
+	// 成功/错误计费闭包共用，不新增查询或重复解析。
+	const defaultModelPrices = parseModelDefaultPrices(
+		hotState.proxySettings[MODEL_DEFAULT_PRICES_KEY],
+	);
 	const headerPolicy = parseHeaderPolicyFromRaw(hotState.proxySettings);
 	const retryConfig = resolveProxyRetryConfig(hotState.proxySettings, {
 		rounds: c.env.PROXY_RETRY_ROUNDS,
@@ -974,10 +984,11 @@ anthropicProxy.post("/messages", tokenAuth, async (c) => {
 	// Record usage
 	const channelForUsage = selectedChannel ?? lastChannel;
 	if (channelForUsage && lastResponse) {
-		const price = getModelPrice(
-			channelForUsage.models_json,
-			selectedModelName ?? "",
-		);
+		const { price } = resolveEffectiveModelPrice({
+			modelsJson: channelForUsage.models_json,
+			modelId: selectedModelName ?? "",
+			defaultPrices: defaultModelPrices,
+		});
 		// 缓存折价倍率：与重试/限流同源（loadProxySettingsCached 快照纯解析，
 		// 生效陈旧窗口 ≤30s）；recordFn 闭包计费时消费
 		const cacheRatios = resolveCacheRatioConfig(hotState.proxySettings);

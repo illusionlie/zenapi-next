@@ -56,9 +56,14 @@ import {
 	loadChannelAliasesByAlias,
 	loadChannelAliasOnlyMap,
 } from "../services/model-aliases";
-import { calculateCost, getModelPrice } from "../services/pricing";
+import {
+	parseModelDefaultPrices,
+	resolveEffectiveModelPrice,
+} from "../services/model-pricing";
+import { calculateCost } from "../services/pricing";
 import {
 	loadProxySettingsCached,
+	MODEL_DEFAULT_PRICES_KEY,
 	resolveCacheRatioConfig,
 	resolveDeveloperNormalizeFlag,
 	resolveProxyRetryConfig,
@@ -978,6 +983,11 @@ proxy.all("/*", tokenAuth, async (c) => {
 	const channelAliasHitMap = new Map(
 		channelAliasHits.map((h) => [h.channel_id, h]),
 	);
+	// 模型默认价来自同一 settings 快照；每请求纯解析一次，计费闭包复用，
+	// 不新增 DB 查询，也不随流式 usage 收尾重复解析。
+	const defaultModelPrices = parseModelDefaultPrices(
+		proxySettings[MODEL_DEFAULT_PRICES_KEY],
+	);
 	const headerPolicy = parseHeaderPolicyFromRaw(proxySettings);
 	const retryConfig = resolveProxyRetryConfig(proxySettings, {
 		rounds: c.env.PROXY_RETRY_ROUNDS,
@@ -1390,10 +1400,11 @@ proxy.all("/*", tokenAuth, async (c) => {
 
 	const channelForUsage = selectedChannel ?? lastChannel;
 	if (channelForUsage && lastResponse) {
-		const price = getModelPrice(
-			channelForUsage.models_json,
-			selectedModelName ?? "",
-		);
+		const { price } = resolveEffectiveModelPrice({
+			modelsJson: channelForUsage.models_json,
+			modelId: selectedModelName ?? "",
+			defaultPrices: defaultModelPrices,
+		});
 		// 缓存折价倍率：与重试/限流同源（loadProxySettingsCached 快照纯解析，
 		// 生效陈旧窗口 ≤30s）；record 闭包计费时消费
 		const cacheRatios = resolveCacheRatioConfig(proxySettings);

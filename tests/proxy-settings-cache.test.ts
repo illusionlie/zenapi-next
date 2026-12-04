@@ -9,12 +9,15 @@ import {
 	IP_AUTH_FAIL_LIMIT_KEY,
 	MAX_PROXY_RETRY_ROUNDS,
 	MAX_RATE_LIMIT_VALUE,
+	MODEL_DEFAULT_PRICES_KEY,
 	PROXY_RETRY_DELAY_MS_KEY,
 	PROXY_RETRY_ROUNDS_KEY,
 	TOKEN_RPM_DEFAULT_KEY,
+	getModelDefaultPrices,
 	loadProxyRetryConfig,
 	loadProxySettingsCached,
 	resolveProxyRetryConfig,
+	setModelDefaultPrices,
 	resolveRateLimitConfig,
 } from "../apps/worker/src/services/settings";
 import {
@@ -97,7 +100,7 @@ describe("loadProxySettingsCached", () => {
 		expect(b.prepareCount()).toBe(1);
 	});
 
-	it("reads all nine proxy keys in a single query", async () => {
+	it("reads all ten proxy keys in a single query", async () => {
 		let boundKeys: string[] = [];
 		const db = {
 			prepare: (sql: string) => {
@@ -122,9 +125,49 @@ describe("loadProxySettingsCached", () => {
 			DEVELOPER_NORMALIZE_ROLE_KEY,
 			TOKEN_RPM_DEFAULT_KEY,
 			IP_AUTH_FAIL_LIMIT_KEY,
-			CACHE_READ_RATIO_KEY,
-			CACHE_WRITE_RATIO_KEY,
+		CACHE_READ_RATIO_KEY,
+		CACHE_WRITE_RATIO_KEY,
+		MODEL_DEFAULT_PRICES_KEY,
+	]);
+	});
+});
+
+describe("model default-price setting helpers", () => {
+	it("reads and writes the serialized JSON value without transforming it", async () => {
+		const calls: Array<{ sql: string; args: unknown[] }> = [];
+		let stored: string | null = null;
+		const db = {
+			prepare: (sql: string) => ({
+				bind: (...args: unknown[]) => {
+					calls.push({ sql, args });
+					return {
+						first: async () =>
+							stored === null ? null : { value: stored },
+						run: async () => {
+							stored = String(args[1]);
+							return {};
+						},
+					};
+				},
+			}),
+		} as unknown as D1Database;
+		const raw =
+			'{"gpt-a":{"input_price":1,"output_price":2,"cache_read_price":0.1}}';
+
+		expect(await getModelDefaultPrices(db)).toBeNull();
+		await setModelDefaultPrices(db, raw);
+		expect(await getModelDefaultPrices(db)).toBe(raw);
+		expect(calls).toHaveLength(3);
+		expect(calls[0]).toEqual({
+			sql: "SELECT value FROM settings WHERE key = ?",
+			args: [MODEL_DEFAULT_PRICES_KEY],
+		});
+		expect(calls[1].sql).toContain("INSERT INTO settings");
+		expect(calls[1].args.slice(0, 2)).toEqual([
+			MODEL_DEFAULT_PRICES_KEY,
+			raw,
 		]);
+		expect(calls[2].args).toEqual([MODEL_DEFAULT_PRICES_KEY]);
 	});
 });
 

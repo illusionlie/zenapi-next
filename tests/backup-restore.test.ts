@@ -136,10 +136,14 @@ function makeRichChannel(
 	};
 }
 
+const MODEL_DEFAULT_PRICES_JSON =
+	'{"gpt-4o":{"input_price":2.5,"output_price":10,"cache_read_price":0.25,"cache_write_price":3.75}}';
+
 const RICH_SETTINGS_ROWS = [
 	{ key: "announcement", value: "hello" },
 	{ key: "log_retention_days", value: "7" },
 	{ key: "stats_retention_days", value: "60" },
+	{ key: "model_default_prices", value: MODEL_DEFAULT_PRICES_JSON },
 	{ key: "proxy_retry_rounds", value: "3" },
 	{ key: "ldc_epay_key", value: "epay-secret-visible-in-admin-ui" },
 	// 排除清单内的键存在于库中，导出必须过滤
@@ -229,6 +233,7 @@ describe("GET /api/backup/export", () => {
 		expect(settings.announcement).toBe("hello");
 		expect(settings.log_retention_days).toBe("7");
 		expect(settings.stats_retention_days).toBe("60");
+		expect(settings.model_default_prices).toBe(MODEL_DEFAULT_PRICES_JSON);
 		expect(settings.proxy_retry_rounds).toBe("3");
 		expect(settings.ldc_epay_key).toBe("epay-secret-visible-in-admin-ui");
 		// 排除清单（管理员密码哈希 / Turnstile secret）绝不出现
@@ -568,7 +573,7 @@ describe("POST /api/backup/import — round-trip and batch shape", () => {
 			channels: 1,
 			model_aliases: 1,
 			channel_model_aliases: 1,
-			settings: 5,
+			settings: 6,
 		});
 		expect(body.cache_staleness).toEqual({
 			channels_seconds: 10,
@@ -626,18 +631,23 @@ describe("POST /api/backup/import — round-trip and batch shape", () => {
 		expect(channelAliasInsert?.args[0]).toBe("cal_1");
 		expect(channelAliasInsert?.args[1]).toBe("ch_rich");
 
-		// settings 恢复 5 条（排除键不进载荷）
+		// settings 恢复 6 条（排除键不进载荷，默认价 JSON 原串保真）
 		const settingsInserts = statements.filter((s) =>
 			s.sql.startsWith("INSERT INTO settings"),
 		);
-		expect(settingsInserts).toHaveLength(5);
+		expect(settingsInserts).toHaveLength(6);
 		expect(settingsInserts.map((s) => s.args[0]).sort()).toEqual([
 			"announcement",
 			"ldc_epay_key",
 			"log_retention_days",
+			"model_default_prices",
 			"proxy_retry_rounds",
 			"stats_retention_days",
 		]);
+		expect(
+			settingsInserts.find((s) => s.args[0] === "model_default_prices")
+				?.args[1],
+		).toBe(MODEL_DEFAULT_PRICES_JSON);
 	});
 
 	it("round-tripped channel feeds the proxy routing stack identically", async () => {

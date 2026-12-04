@@ -281,7 +281,7 @@ describe("resolveCacheRatioConfig — clamp [0,100] 与脏值降 1", () => {
 	it("both keys are in PROXY_SETTING_KEYS (shared single query)", () => {
 		expect(PROXY_SETTING_KEYS).toContain(CACHE_READ_RATIO_KEY);
 		expect(PROXY_SETTING_KEYS).toContain(CACHE_WRITE_RATIO_KEY);
-		expect(PROXY_SETTING_KEYS).toHaveLength(9);
+		expect(PROXY_SETTING_KEYS).toHaveLength(10);
 	});
 });
 
